@@ -1,1 +1,1 @@
-[Link to proposal](https://docs.google.com/document/d/1WdVJ0jI8pG_cyY_lrof9q5zPBJe9e-C8-w5NT5RgrTs/edit?usp=sharing)
+[Link to proposal](https://docs.google.com/document/d/1lznrHTQNxP61BSuNCkVPr8zvCDYgIEyhROrcDW2ItI0/edit?usp=sharing)
