@@ -1,0 +1,11 @@
+data/
+*.pt
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+runs/
+.DS_Store
+*.mp4
+*.mov
+*.mkv
+*.avi
