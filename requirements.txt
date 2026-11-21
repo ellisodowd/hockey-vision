@@ -3,3 +3,7 @@ opencv-python
 jupyter
 ipykernel
 matplotlib
+scipy
+typer
+tqdm
+pytest

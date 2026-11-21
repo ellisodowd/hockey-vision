@@ -1,0 +1,170 @@
+"""Identity state machine tests on synthetic frames.
+
+Each player box is painted a gray level of ``10 * number``; the fake OCR reads the number back
+from the crop's center pixel, so "what OCR sees" follows the pixels, not the track id.
+"""
+import numpy as np
+
+from hockey_vision.identify.identity import IdentityConfig, IdentityManager, IdState
+from hockey_vision.identify.ocr import CallableOCR, parse_number
+from hockey_vision.identify.roster import Roster
+from hockey_vision.identify.team import TeamAssigner
+from hockey_vision.track.base import TrackEvent
+from hockey_vision.track.bytetrack import ByteTracker
+
+H, W, BOX_W, BOX_H = 400, 1000, 40, 100
+
+
+class CountingOCR(CallableOCR):
+    def __init__(self):
+        self.calls = 0
+        super().__init__(self._read)
+
+    def _read(self, crop):
+        self.calls += 1
+        n = int(round(crop[crop.shape[0] // 2, crop.shape[1] // 2].mean() / 10))
+        return (n, 0.9) if n > 0 else (None, 0.0)
+
+
+def scene(players):
+    """players: list of (track_id, x, number) -> frame, tracks (M,7)."""
+    frame = np.zeros((H, W, 3), np.uint8)
+    rows = []
+    for tid, x, num in players:
+        frame[150:150 + BOX_H, x:x + BOX_W] = 10 * num
+        rows.append([x, 150, x + BOX_W, 150 + BOX_H, tid, 0.9, 0])
+    return frame, np.array(rows, np.float32)
+
+
+def mgr(ocr, **cfg):
+    return IdentityManager(ocr, config=IdentityConfig(ocr_every=1, **cfg))
+
+
+def run(m, seq, events=None):
+    out = None
+    for f, players in enumerate(seq, start=1):
+        frame, tracks = scene(players)
+        out = m.step(f, frame, tracks, (events or {}).get(f))
+    return out
+
+
+def test_parse_number():
+    assert parse_number("17") == 17
+    assert parse_number(" #9 ") == 9
+    assert parse_number("00") == 0
+    assert parse_number("07") is None
+    assert parse_number("123") is None
+    assert parse_number("") is None
+
+
+def test_locks_then_stops_ocr():
+    ocr = CountingOCR()
+    m = mgr(ocr)
+    ids = run(m, [[(1, 100 + 3 * t, 17)] for t in range(20)])
+    assert ids[0].state == IdState.LOCKED and ids[0].number == 17
+    assert ocr.calls == 3  # lock_reads, then never again
+    import json
+    assert json.loads(json.dumps(m.summary()))["players"] == {"#17": [1]}  # JSON-safe keys
+
+
+def test_ocr_retries_until_number_visible():
+    ocr = CountingOCR()
+    m = mgr(ocr)
+    # number hidden (value 0 -> no read) for 10 frames, then visible
+    seq = [[(1, 100, 0)]] * 10 + [[(1, 100, 17)]] * 10
+    ids = run(m, seq)
+    assert ids[0].state == IdState.LOCKED and ids[0].number == 17
+    assert ocr.calls == 13
+
+
+def test_ocr_every_throttles():
+    ocr = CountingOCR()
+    m = IdentityManager(ocr, config=IdentityConfig(ocr_every=5, lock_reads=100))
+    run(m, [[(1, 100, 17)]] * 20)
+    assert ocr.calls == 4  # frames 1, 6, 11, 16
+
+
+def test_crossing_with_id_swap_is_repaired():
+    ocr = CountingOCR()
+    m = mgr(ocr)
+    before = [[(1, 100, 17), (2, 600, 22)]] * 5          # both lock
+    overlap = [[(1, 330, 17), (2, 350, 22)]] * 5          # boxes overlap: no OCR, contested
+    after = [[(1, 600, 22), (2, 100, 17)]] * 5            # tracker swapped the ids
+    ids = run(m, before + overlap + after)
+    by_tid = {i.track_id: i for i in ids}
+    assert by_tid[1].number == 22 and by_tid[2].number == 17
+    assert all(i.state == IdState.LOCKED for i in ids)
+    kinds = [(e["track_id"], e["event"]) for e in m.events]
+    assert (1, "verify") in kinds and (1, "reassigned") in kinds
+
+
+def test_crossing_without_swap_reconfirms_cheaply():
+    ocr = CountingOCR()
+    m = mgr(ocr)
+    seq = [[(1, 100, 17), (2, 600, 22)]] * 5 + [[(1, 330, 17), (2, 350, 22)]] * 5 + [[(1, 100, 17), (2, 600, 22)]] * 5
+    ids = run(m, seq)
+    assert all(i.state == IdState.LOCKED for i in ids)
+    assert ocr.calls == 3 * 2 + 2 * 2  # lock: 3 reads each; re-verify: 2 each
+    assert [e["event"] for e in m.events if e["track_id"] == 1] == ["new", "locked", "verify", "confirmed"]
+
+
+def test_tracker_events_trigger_verify():
+    ocr = CountingOCR()
+    m = mgr(ocr)
+    seq = [[(1, 100, 17)]] * 8
+    ids = run(m, seq, events={5: {1: TrackEvent(reactivated=True)}})
+    assert ids[0].state == IdState.LOCKED
+    assert [e["detail"] for e in m.events if e["event"] == "verify"] == ["reentered"]
+
+
+def test_small_boxes_and_roster():
+    ocr = CountingOCR()
+    m = IdentityManager(ocr, roster=Roster({"home": {22}}), config=IdentityConfig(ocr_every=1))
+    ids = run(m, [[(1, 100, 17)]] * 10)  # 17 is not on the roster
+    assert ids[0].state == IdState.UNKNOWN and ocr.calls == 10
+
+    ocr2 = CountingOCR()
+    m2 = IdentityManager(ocr2, config=IdentityConfig(ocr_every=1, min_box_h=200))
+    run(m2, [[(1, 100, 17)]] * 5)
+    assert ocr2.calls == 0
+
+
+class OneTeam:
+    def observe(self, *a): pass
+    def forget(self, *a): pass
+    def step(self): pass
+    def team_of(self, tid): return "A"
+
+
+def test_duplicate_number_on_same_team():
+    ocr = CountingOCR()
+    m = IdentityManager(ocr, teams=OneTeam(), config=IdentityConfig(ocr_every=1))
+    # track 1 locks #17 over 6 frames (more vote weight); track 2 appears later also reading 17
+    seq = [[(1, 100, 17)]] * 3 + [[(1, 100, 17), (2, 600, 17)]] * 3
+    ids = run(m, seq)
+    by_tid = {i.track_id: i for i in ids}
+    assert by_tid[1].state == IdState.LOCKED
+    assert by_tid[2].state == IdState.VERIFY and by_tid[2].reason == "duplicate"
+
+
+def test_team_assigner_splits_colors():
+    ta = TeamAssigner(n_teams=2, min_samples=2, min_tracks=4, refit_every=1)
+    rng = np.random.default_rng(0)
+    for _ in range(3):
+        for tid in (1, 2, 3):
+            ta.observe(tid, np.array([60, 200, 180]) + rng.normal(0, 2, 3))   # red-ish (Lab)
+        for tid in (4, 5, 6):
+            ta.observe(tid, np.array([40, 140, 80]) + rng.normal(0, 2, 3))    # blue-ish
+        ta.step()
+    teams = {tid: ta.team_of(tid) for tid in range(1, 7)}
+    assert teams[1] == teams[2] == teams[3] != teams[4] == teams[5] == teams[6]
+
+
+def test_bytetrack_reports_reactivation():
+    trk = ByteTracker()
+    flags = []
+    for t in range(20):
+        dets = [] if 8 <= t < 12 else [[100 + 4 * t, 200, 140 + 4 * t, 300, 0.9, 0]]
+        trk.update(np.array(dets, np.float32).reshape(-1, 6))
+        flags.append(trk.last_events.get(1, TrackEvent()).reactivated)
+    assert flags.index(True) == 12 and sum(flags) == 1

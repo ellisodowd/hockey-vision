@@ -9,3 +9,6 @@ runs/
 *.mov
 *.mkv
 *.avi
+out/
+*.egg-info/
+.pytest_cache/

@@ -11,6 +11,84 @@ We use computer vision on Cal Ice Hockey game footage to detect and track player
 ```
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+pip install -e .          # installs the hv-* commands below
 ```
 
 Put game clips in `data/` (git-ignored), then open `notebooks/01_explore.ipynb` with the `hockey-vision` kernel.
+
+## Command-line tools
+
+All commands take `--help`. A bare model name like `yolo26n.pt` is downloaded by Ultralytics on first use; any other path must exist.
+
+| Command | What it does |
+|---|---|
+| `hv-detect` | Run a model on a video, image, or folder of images. Writes `det.txt` (MOT format), annotated frames, and `summary.json`. |
+| `hv-track` | Detect + track over a clip. Writes `<seq>.txt` (MOT format), `<seq>.mp4`, and `<seq>.json`. |
+| `hv-eval` | Score tracks against ground truth (MOTA, IDF1, IDSW, ...). |
+| `hv-seq` | Cut a game video into a SoccerNet-style sequence folder to annotate. |
+
+```
+# same as the explore notebook: 4 evenly spaced frames
+hv-detect --source data/cal_vs_ucsd_demo_clip.mp4 --out out/detect --n-frames 4
+
+# track players over the first 300 frames with our ByteTrack, then with Ultralytics' BoT-SORT as a baseline
+hv-track --source data/cal_vs_ucsd_demo_clip.mp4 --out out/track/bytetrack --max-frames 300
+hv-track --source data/cal_vs_ucsd_demo_clip.mp4 --out out/track/ul-botsort --tracker ul-botsort --max-frames 300
+
+# once ground truth exists
+hv-eval --gt data/tracking/test --pred out/track/bytetrack --out out/eval/bytetrack.json
+```
+
+## Player tracking framework (following SoccerNet-Tracking)
+
+Hockey player tracking is multi-object tracking, so we follow the [SoccerNet-Tracking](https://github.com/SoccerNet/sn-tracking) setup: tracking-by-detection, MOTChallenge file formats, and a fixed train/test layout so tracker variants can be compared fairly.
+
+**Pipeline** (`src/hockey_vision/track/`): every frame goes through the `Detector` (YOLO, giving `[x1,y1,x2,y2,score,cls]`), then `Tracker.update(dets, frame)` (giving `[x1,y1,x2,y2,id,score,cls]`), then a MOT `.txt` and an annotated video.
+
+- `bytetrack.py`: our ByteTrack, with a Kalman filter and two-stage IoU matching. Low-confidence detections (occluded players, players at the far boards) keep existing tracks alive but never start new ones.
+- `registry.py`: trackers by name. New trackers go here and implement the `Tracker` protocol in `base.py`. `ul-bytetrack` and `ul-botsort` run Ultralytics' built-in trackers as a reference.
+- `eval/metrics.py`: MOTA/MOTP/IDSW (CLEAR-MOT) and IDF1. SoccerNet ranks by HOTA; that will come from TrackEval once we have labeled sequences, because our files already use its layout.
+
+**Data layout** (same as SoccerNet; see `src/hockey_vision/mot_format.py`):
+
+```
+data/tracking/{train,test}/<SEQ>/
+    img1/000001.jpg ...   seqinfo.ini   gameinfo.ini
+    gt/gt.txt             # frame,id,x,y,w,h,conf,-1,-1,-1  (1-based frames)
+```
+
+To make ground truth, run `hv-seq --video <game.mp4> --out data/tracking/train --start-s 120` (this makes a 30 s clip, like SoccerNet). Annotate `img1/` in CVAT, export as MOT 1.1 into `gt/gt.txt`, and record each id's role, team, and jersey in `gameinfo.ini`.
+
+### Player identity: jersey number + team color
+
+`hv-track --identify` runs `IdentityManager` (`src/hockey_vision/identify/identity.py`) after the tracker on every frame. Each track carries an identity state, and OCR only runs on tracks whose number is still in doubt:
+
+| State | OCR? | Leaves when |
+|---|---|---|
+| `unknown` (new track) | yes, on clean crops every `--ocr-every` frames | `--lock-reads` agreeing reads, at least 70% of the vote weight, number on `--roster` |
+| `locked` (`#17A`) | **no** | a suspicion trigger fires |
+| `verify` (`#17?A`) | yes, with #17 as the prior | 2 reads of #17 confirm it; a different number must clear the full lock bar (this also fixes ID swaps) |
+
+The suspicion triggers are:
+- `reentered`: the tracker re-associated a lost track using motion only.
+- `low_score_match` or `weak_match`: the track was kept alive by a weak detection or a low-IoU match.
+- `crossed`: the box overlapped another player's box and has now separated.
+- `duplicate`: two live tracks claim the same team and number.
+
+A player who leaves the frame for longer than ByteTrack's buffer comes back with a new track ID, starting in `unknown`. Once it locks, the summary groups every track ID with the same team and number into one player.
+
+- **Crops** (`crops.py`): a torso band of the box, upscaled. Only boxes taller than `--min-box-h` that overlap no other track are read.
+- **OCR** (`ocr.py`): `--ocr none` (the default) runs everything except reading, and `easyocr` is an off-the-shelf baseline. To plug in any reader (fine-tuned PARSeq, a VLM call), wrap it as `CallableOCR(fn)` where `fn(crop) -> (number or None, conf)`, then register it in `build_ocr`.
+- **Team** (`team.py`): k-means on each track's median torso color, with labels `A`/`B`. Use `--n-teams 3` to give refs their own cluster.
+- **Outputs**: `<seq>.ids.csv` (state, team, and number per frame and track), `<seq>.events.csv` (every transition: `new`, `locked`, `verify`, `confirmed`, `reassigned`, with the reason), and an `identity` block in `<seq>.json` listing the track IDs for each player.
+
+```
+hv-track --source data/clip.mp4 --out out/track/id --identify --ocr easyocr --roster data/roster.json
+```
+
+**Next steps** (roughly the stages of SoccerNet's game-state pipeline):
+
+1. Labeled sequences, plus a fine-tuned detector with hockey classes (player, goalie, referee, puck). COCO `person` also catches fans and the bench.
+2. A rink mask, so people in the stands and on the bench are dropped before tracking.
+3. Appearance ReID in the association step (DeepSORT/BoT-SORT-style) to fix ID switches in scrums and after line changes.
+4. A jersey-number reader that actually works on our crops (fine-tune on labeled torso crops), mapping team clusters to home/away, and a homography onto a top-down rink for speed, TOI, and shifts.
