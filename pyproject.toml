@@ -21,10 +21,14 @@ dev = ["pytest>=8.0"]
 notebook = ["jupyter", "ipykernel", "matplotlib"]
 
 [project.scripts]
-hv-detect = "hockey_vision.detect.cli:app"
-hv-track = "hockey_vision.track.cli:app"
-hv-eval = "hockey_vision.eval.cli:app"
-hv-seq = "hockey_vision.data.cli:app"
+hv-detect = "detect.cli:app"
+hv-track = "track.cli:app"
+hv-eval = "eval.cli:app"
+hv-seq = "data.cli:app"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["frames", "mot_format", "viz"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

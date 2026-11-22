@@ -4,6 +4,6 @@ Pipeline per frame::
 
     frame --Detector--> dets (N,6) --Tracker.update--> tracks (M,7) --> MOT .txt / annotated video
 
-Trackers implement :class:`hockey_vision.track.base.Tracker` and are created by name with
-:func:`hockey_vision.track.registry.build_tracker`.
+Trackers implement :class:`track.base.Tracker` and are created by name with
+:func:`track.registry.build_tracker`.
 """

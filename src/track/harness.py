@@ -4,7 +4,8 @@ Output layout (drop-in for ``hv-eval`` and for TrackEval's MOT layout)::
 
     <out>/<seq>.txt      # frame,id,x,y,w,h,score,cls,-1,-1   (1-based frames)
     <out>/<seq>.mp4      # annotated, colored by track id   (--save-video)
-    <out>/<seq>.json     # run summary
+    <out>/<seq>.json     # run summary (incl. timing totals/averages)
+    <out>/<seq>.timing.csv  # per-frame ms: read, detect, track, identify, render, total
     <out>/<seq>.ids.csv     # per frame & track: identity state, team, number   (--identify)
     <out>/<seq>.events.csv  # identity transitions: new/locked/verify/confirmed/reassigned
 """
@@ -18,11 +19,11 @@ from typing import Optional
 
 from tqdm import tqdm
 
-from hockey_vision.detect.detector import Detector
-from hockey_vision.io import FrameSource
-from hockey_vision.mot_format import write_mot
-from hockey_vision.track.registry import ULTRALYTICS_TRACKERS, build_tracker
-from hockey_vision.viz import VideoSink, draw_tracks
+from detect.detector import Detector
+from frames import FrameSource
+from mot_format import write_mot
+from track.registry import ULTRALYTICS_TRACKERS, build_tracker
+from viz import VideoSink, draw_tracks
 
 
 def run_track(
@@ -47,7 +48,7 @@ def run_track(
     identify: bool = False,
     ocr: str = "none",
     roster: Optional[str] = None,
-    n_teams: int = 2,
+    teams: bool = True,
     identity_kwargs: Optional[dict] = None,
 ) -> dict:
     src = FrameSource(source, start=start, end=end, stride=stride, max_frames=max_frames)
@@ -61,28 +62,35 @@ def run_track(
 
     mgr = None
     if identify:
-        from hockey_vision.identify.identity import IdentityConfig, IdentityManager
-        from hockey_vision.identify.ocr import build_ocr
-        from hockey_vision.identify.roster import Roster
-        from hockey_vision.identify.team import TeamAssigner
+        from identify.identity import IdentityConfig, IdentityManager
+        from identify.ocr import build_ocr
+        from identify.roster import Roster
+        from identify.team import TeamAssigner
 
         mgr = IdentityManager(
             build_ocr(ocr),
             roster=Roster.load(roster),
-            teams=TeamAssigner(n_teams=n_teams) if n_teams > 0 else None,
+            teams=TeamAssigner() if teams else None,
             config=IdentityConfig(**(identity_kwargs or {})),
         )
 
-    rows, ids, id_rows = [], set(), []
+    rows, ids, id_rows, timing_rows = [], set(), [], []
     sink = VideoSink(out / f"{seq}.mp4", fps=src.effective_fps, scale=video_scale) if save_video else None
-    t0 = time.perf_counter()
+    clock = time.perf_counter
+    t0 = clock()
     n_done = 0
     try:
+        t_prev = clock()
         for idx, frame in tqdm(src, total=len(src), desc=f"track[{tracker}]", unit="frame"):
+            t_read = clock()
             if use_ul:
                 tracks = det.track_ultralytics(frame, ULTRALYTICS_TRACKERS[tracker])
+                t_det = t_trk = clock()
             else:
-                tracks = trk.update(det(frame), frame)
+                dets = det(frame)
+                t_det = clock()
+                tracks = trk.update(dets, frame)
+                t_trk = clock()
             n_done += 1
             for x1, y1, x2, y2, tid, s, c in tracks:
                 rows.append((idx + 1, int(tid), x1, y1, x2 - x1, y2 - y1, s, int(c)))
@@ -95,12 +103,37 @@ def run_track(
                 for i in idents:
                     id_rows.append((idx + 1, i.track_id, i.state.value, i.team or "",
                                     "" if i.number is None else i.number, round(i.conf, 3)))
+            t_id = clock()
             if sink:
                 sink.write(draw_tracks(frame, tracks, det.names, extra=labels))
+            t_end = clock()
+            ms = lambda a, b: round((b - a) * 1000, 3)  # noqa: E731
+            timing_rows.append((idx + 1, ms(t_prev, t_read), ms(t_read, t_det), ms(t_det, t_trk),
+                                ms(t_trk, t_id), ms(t_id, t_end), ms(t_prev, t_end)))
+            t_prev = t_end
     finally:
         if sink:
             sink.close()
-    elapsed = time.perf_counter() - t0
+    elapsed = clock() - t0
+
+    # Per-frame timing (ms). read = decode/seek; detect = YOLO incl. pre/post-processing;
+    # render = drawing + writing the annotated video. Frame 1 includes CUDA warmup.
+    with (out / f"{seq}.timing.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["frame", "read_ms", "detect_ms", "track_ms", "identify_ms", "render_ms", "total_ms"])
+        w.writerows(timing_rows)
+    totals = [r[-1] for r in timing_rows]
+    timing = {
+        "total_s": round(elapsed, 3),
+        "mean_ms_per_frame": round(sum(totals) / len(totals), 2) if totals else None,
+        "mean_ms_per_frame_excl_first": round(sum(totals[1:]) / len(totals[1:]), 2) if len(totals) > 1 else None,
+        "first_frame_ms": totals[0] if totals else None,
+        "max_ms": max(totals) if totals else None,
+        "mean_ms_by_stage": {
+            k: round(sum(r[i] for r in timing_rows) / len(timing_rows), 2) if timing_rows else None
+            for i, k in enumerate(["read", "detect", "track", "identify", "render"], start=1)
+        },
+    }
 
     write_mot(out / f"{seq}.txt", rows)
     lengths: dict[int, int] = {}
@@ -120,6 +153,7 @@ def run_track(
         "params": {"imgsz": imgsz, "conf": conf, "iou": iou, "classes": det.classes, "stride": stride},
         "seconds": round(elapsed, 2),
         "fps": round(n_done / elapsed, 2) if elapsed else None,
+        "timing": timing,
     }
     if mgr is not None:
         with (out / f"{seq}.ids.csv").open("w", newline="", encoding="utf-8") as f:
@@ -130,6 +164,6 @@ def run_track(
             w = csv.DictWriter(f, fieldnames=["frame", "track_id", "event", "number", "detail"])
             w.writeheader()
             w.writerows(mgr.events)
-        summary["identity"] = {"ocr": ocr, "roster": roster, "n_teams": n_teams, **mgr.summary()}
+        summary["identity"] = {"ocr": ocr, "roster": roster, "teams_enabled": teams, **mgr.summary()}
     (out / f"{seq}.json").write_text(json.dumps(summary, indent=2))
     return summary

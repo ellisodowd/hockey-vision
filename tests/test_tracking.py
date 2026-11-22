@@ -1,11 +1,11 @@
 import cv2
 import numpy as np
 
-from hockey_vision.eval.metrics import evaluate_sequence
-from hockey_vision.io import FrameSource
-from hockey_vision.mot_format import read_mot, write_mot
-from hockey_vision.track.bytetrack import ByteTracker
-from hockey_vision.track.matching import iou_matrix
+from eval.metrics import evaluate_sequence
+from frames import FrameSource
+from mot_format import read_mot, write_mot
+from track.bytetrack import ByteTracker
+from track.matching import iou_matrix
 
 
 def _det(x, y, w=40, h=100, s=0.9, c=0):

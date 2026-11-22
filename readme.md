@@ -43,13 +43,13 @@ hv-eval --gt data/tracking/test --pred out/track/bytetrack --out out/eval/bytetr
 
 Hockey player tracking is multi-object tracking, so we follow the [SoccerNet-Tracking](https://github.com/SoccerNet/sn-tracking) setup: tracking-by-detection, MOTChallenge file formats, and a fixed train/test layout so tracker variants can be compared fairly.
 
-**Pipeline** (`src/hockey_vision/track/`): every frame goes through the `Detector` (YOLO, giving `[x1,y1,x2,y2,score,cls]`), then `Tracker.update(dets, frame)` (giving `[x1,y1,x2,y2,id,score,cls]`), then a MOT `.txt` and an annotated video.
+**Pipeline** (`src/track/`): every frame goes through the `Detector` (YOLO, giving `[x1,y1,x2,y2,score,cls]`), then `Tracker.update(dets, frame)` (giving `[x1,y1,x2,y2,id,score,cls]`), then a MOT `.txt` and an annotated video.
 
 - `bytetrack.py`: our ByteTrack, with a Kalman filter and two-stage IoU matching. Low-confidence detections (occluded players, players at the far boards) keep existing tracks alive but never start new ones.
 - `registry.py`: trackers by name. New trackers go here and implement the `Tracker` protocol in `base.py`. `ul-bytetrack` and `ul-botsort` run Ultralytics' built-in trackers as a reference.
 - `eval/metrics.py`: MOTA/MOTP/IDSW (CLEAR-MOT) and IDF1. SoccerNet ranks by HOTA; that will come from TrackEval once we have labeled sequences, because our files already use its layout.
 
-**Data layout** (same as SoccerNet; see `src/hockey_vision/mot_format.py`):
+**Data layout** (same as SoccerNet; see `src/mot_format.py`):
 
 ```
 data/tracking/{train,test}/<SEQ>/
@@ -61,13 +61,13 @@ To make ground truth, run `hv-seq --video <game.mp4> --out data/tracking/train -
 
 ### Player identity: jersey number + team color
 
-`hv-track --identify` runs `IdentityManager` (`src/hockey_vision/identify/identity.py`) after the tracker on every frame. Each track carries an identity state, and OCR only runs on tracks whose number is still in doubt:
+`hv-track --identify` runs `IdentityManager` (`src/identify/identity.py`) after the tracker on every frame. Each track carries an identity state, and OCR only runs on tracks whose number is still in doubt:
 
 | State | OCR? | Leaves when |
 |---|---|---|
 | `unknown` (new track) | yes, on clean crops every `--ocr-every` frames | `--lock-reads` agreeing reads, at least 70% of the vote weight, number on `--roster` |
-| `locked` (`#17A`) | **no** | a suspicion trigger fires |
-| `verify` (`#17?A`) | yes, with #17 as the prior | 2 reads of #17 confirm it; a different number must clear the full lock bar (this also fixes ID swaps) |
+| `locked` (`#17W`) | **no** | a suspicion trigger fires |
+| `verify` (`#17?W`) | yes, with #17 as the prior | 2 reads of #17 confirm it; a different number must clear the full lock bar (this also fixes ID swaps) |
 
 The suspicion triggers are:
 - `reentered`: the tracker re-associated a lost track using motion only.
@@ -79,7 +79,7 @@ A player who leaves the frame for longer than ByteTrack's buffer comes back with
 
 - **Crops** (`crops.py`): a torso band of the box, upscaled. Only boxes taller than `--min-box-h` that overlap no other track are read.
 - **OCR** (`ocr.py`): `--ocr none` (the default) runs everything except reading, and `easyocr` is an off-the-shelf baseline. To plug in any reader (fine-tuned PARSeq, a VLM call), wrap it as `CallableOCR(fn)` where `fn(crop) -> (number or None, conf)`, then register it in `build_ocr`.
-- **Team** (`team.py`): k-means on each track's median torso color, with labels `A`/`B`. Use `--n-teams 3` to give refs their own cluster.
+- **Team** (`team.py`): a white team (`W`) and an other-color team (`C`), from k-means on each track's median torso color (the whiter cluster is `W`). k-means refits only until the two colors are *set* (well separated and stable over several fits), then never again. After that a track locks its team once it is clearly closer to one color and stops sampling; crossing another player or re-entering unlocks it. `--no-teams` turns this off.
 - **Outputs**: `<seq>.ids.csv` (state, team, and number per frame and track), `<seq>.events.csv` (every transition: `new`, `locked`, `verify`, `confirmed`, `reassigned`, with the reason), and an `identity` block in `<seq>.json` listing the track IDs for each player.
 
 ```

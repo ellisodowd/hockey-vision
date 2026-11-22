@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from hockey_vision.track.matching import iou_matrix
+from track.matching import iou_matrix
 
 
 @dataclass

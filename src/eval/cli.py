@@ -24,8 +24,8 @@ def main(
     out: Optional[Path] = typer.Option(None, "--out", help="Write per-sequence + combined metrics JSON here."),
 ) -> None:
     """Compute MOTA / IDF1 / IDSW per sequence and combined."""
-    from hockey_vision.eval.metrics import Counts, evaluate_sequence
-    from hockey_vision.mot_format import read_mot
+    from eval.metrics import Counts, evaluate_sequence
+    from mot_format import read_mot
 
     if gt.is_file():
         pairs = [(pred.stem if pred.is_file() else gt.parent.parent.name, gt, pred if pred.is_file() else None)]

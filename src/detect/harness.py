@@ -10,10 +10,10 @@ from typing import Optional
 import cv2
 from tqdm import tqdm
 
-from hockey_vision.detect.detector import Detector
-from hockey_vision.io import FrameSource
-from hockey_vision.mot_format import write_mot
-from hockey_vision.viz import VideoSink, draw_detections
+from detect.detector import Detector
+from frames import FrameSource
+from mot_format import write_mot
+from viz import VideoSink, draw_detections
 
 
 def run_detect(

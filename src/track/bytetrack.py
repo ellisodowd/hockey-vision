@@ -23,9 +23,9 @@ from typing import Optional
 
 import numpy as np
 
-from hockey_vision.track.base import EMPTY_TRACKS, TrackEvent
-from hockey_vision.track.kalman import KalmanFilterXYAH, xyah_to_xyxy, xyxy_to_xyah
-from hockey_vision.track.matching import iou_matrix, linear_assignment
+from track.base import EMPTY_TRACKS, TrackEvent
+from track.kalman import KalmanFilterXYAH, xyah_to_xyxy, xyxy_to_xyah
+from track.matching import iou_matrix, linear_assignment
 
 
 class TrackState(IntEnum):

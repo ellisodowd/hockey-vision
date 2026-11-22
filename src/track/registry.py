@@ -1,7 +1,7 @@
 """Name -> tracker factory. Add new trackers (SORT, DeepSORT, our own ReID tracker, ...) here."""
 from __future__ import annotations
 
-from hockey_vision.track.base import Tracker
+from track.base import Tracker
 
 # Trackers implemented in this repo (fed by our Detector).
 NATIVE_TRACKERS = ("bytetrack",)
@@ -13,7 +13,7 @@ ALL_TRACKERS = (*NATIVE_TRACKERS, *ULTRALYTICS_TRACKERS)
 
 def build_tracker(name: str, *, frame_rate: float, **kwargs) -> Tracker:
     if name == "bytetrack":
-        from hockey_vision.track.bytetrack import ByteTracker
+        from track.bytetrack import ByteTracker
 
         return ByteTracker(frame_rate=frame_rate, **kwargs)
     raise ValueError(f"unknown tracker {name!r}; choose from {', '.join(ALL_TRACKERS)}")

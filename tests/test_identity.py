@@ -5,12 +5,12 @@ from the crop's center pixel, so "what OCR sees" follows the pixels, not the tra
 """
 import numpy as np
 
-from hockey_vision.identify.identity import IdentityConfig, IdentityManager, IdState
-from hockey_vision.identify.ocr import CallableOCR, parse_number
-from hockey_vision.identify.roster import Roster
-from hockey_vision.identify.team import TeamAssigner
-from hockey_vision.track.base import TrackEvent
-from hockey_vision.track.bytetrack import ByteTracker
+from identify.identity import IdentityConfig, IdentityManager, IdState
+from identify.ocr import CallableOCR, parse_number
+from identify.roster import Roster
+from identify.team import COLOR, WHITE, TeamAssigner, TeamConfig
+from track.base import TrackEvent
+from track.bytetrack import ByteTracker
 
 H, W, BOX_W, BOX_H = 400, 1000, 40, 100
 
@@ -147,17 +147,110 @@ def test_duplicate_number_on_same_team():
     assert by_tid[2].state == IdState.VERIFY and by_tid[2].reason == "duplicate"
 
 
-def test_team_assigner_splits_colors():
-    ta = TeamAssigner(n_teams=2, min_samples=2, min_tracks=4, refit_every=1)
-    rng = np.random.default_rng(0)
-    for _ in range(3):
-        for tid in (1, 2, 3):
-            ta.observe(tid, np.array([60, 200, 180]) + rng.normal(0, 2, 3))   # red-ish (Lab)
-        for tid in (4, 5, 6):
-            ta.observe(tid, np.array([40, 140, 80]) + rng.normal(0, 2, 3))    # blue-ish
+WHITE_LAB = np.array([220, 128, 130])   # white jersey (OpenCV Lab)
+NAVY_LAB = np.array([45, 135, 105])     # navy jersey
+
+
+def feed(ta, frames, white=(1, 2, 3), navy=(4, 5, 6), noise=3.0, seed=0):
+    rng = np.random.default_rng(seed)
+    for _ in range(frames):
+        for tid in white:
+            if ta.wants_color(tid):
+                ta.observe(tid, WHITE_LAB + rng.normal(0, noise, 3))
+        for tid in navy:
+            if ta.wants_color(tid):
+                ta.observe(tid, NAVY_LAB + rng.normal(0, noise, 3))
         ta.step()
+        for tid in (*white, *navy):
+            ta.team_of(tid)
+
+
+def small_cfg(**kw):
+    base = dict(min_samples=2, min_tracks=4, refit_every=1, set_stable_fits=3, track_lock_samples=4)
+    base.update(kw)
+    return TeamConfig(**base)
+
+
+def test_white_team_is_W_and_other_is_C():
+    ta = TeamAssigner(small_cfg())
+    feed(ta, 3)
     teams = {tid: ta.team_of(tid) for tid in range(1, 7)}
-    assert teams[1] == teams[2] == teams[3] != teams[4] == teams[5] == teams[6]
+    assert teams[1] == teams[2] == teams[3] == WHITE
+    assert teams[4] == teams[5] == teams[6] == COLOR
+
+
+def test_colors_get_set_then_never_refit():
+    ta = TeamAssigner(small_cfg())
+    feed(ta, 2)
+    assert not ta.is_set
+    feed(ta, 3)
+    assert ta.is_set and ta.separation >= ta.cfg.set_separation
+    fits, cents = ta.fits, ta.centroids.copy()
+    feed(ta, 20, white=(7, 8), navy=(9,))   # new tracks keep arriving
+    assert ta.fits == fits and np.array_equal(ta.centroids, cents)
+    assert ta.team_of(7) == WHITE and ta.team_of(9) == COLOR
+
+
+def test_overlapping_colors_never_set():
+    ta = TeamAssigner(small_cfg())
+    # both "teams" the same gray: no confident split
+    rng = np.random.default_rng(1)
+    for _ in range(10):
+        for tid in range(1, 7):
+            ta.observe(tid, np.array([128, 128, 128]) + rng.normal(0, 15, 3))
+        ta.step()
+    assert not ta.is_set
+
+
+def test_one_team_in_view_is_not_split():
+    ta = TeamAssigner(small_cfg())
+    rng = np.random.default_rng(2)
+    for _ in range(10):  # a navy huddle: two shades of navy, no white team yet
+        for tid, base in [(1, NAVY_LAB), (2, NAVY_LAB), (3, NAVY_LAB + [20, 0, 0]), (4, NAVY_LAB + [20, 0, 0])]:
+            ta.observe(tid, base + rng.normal(0, 2, 3))
+        ta.step()
+    assert not ta.is_set
+    assert {ta.team_of(t) for t in (1, 2, 3, 4)} == {COLOR}
+    feed(ta, 10, white=(5, 6, 7), navy=(1, 2))   # the white team arrives
+    assert ta.is_set and ta.team_of(5) == WHITE and ta.team_of(1) == COLOR
+
+
+def test_tracks_lock_team_and_stop_sampling():
+    ta = TeamAssigner(small_cfg())
+    feed(ta, 10)
+    assert ta.is_set
+    assert set(ta.locked) == {1, 2, 3, 4, 5, 6}
+    assert not ta.wants_color(1)
+    ta.observe(1, NAVY_LAB)                # ignored once locked
+    assert ta.team_of(1) == WHITE
+    ta.forget(1)                           # e.g. crossed another player: unlock, re-sample
+    assert ta.wants_color(1) and ta.team_of(1) is None
+    for _ in range(4):
+        ta.observe(1, NAVY_LAB)
+    assert ta.team_of(1) == COLOR and ta.locked[1] == COLOR
+
+
+def test_identity_skips_color_for_locked_tracks():
+    class Spy(TeamAssigner):
+        observed = 0
+        def observe(self, tid, color):
+            Spy.observed += 1
+            super().observe(tid, color)
+    ta = Spy(small_cfg())
+    m = IdentityManager(CountingOCR(), teams=ta, config=IdentityConfig(ocr_every=1))
+    frame = np.zeros((400, 1000, 3), np.uint8)
+    frame[:, :500] = 255                   # left half white, right half navy-ish (BGR)
+    frame[:, 500:] = (80, 30, 20)
+    boxes = np.array([[x, 50, x + 60, 300, tid, 0.9, 0] for tid, x in
+                      [(1, 20), (2, 150), (3, 300), (4, 520), (5, 700), (6, 880)]], np.float32)
+    for f in range(1, 20):
+        ids = m.step(f, frame, boxes)
+    assert ta.is_set and len(ta.locked) == 6
+    before = Spy.observed
+    m.step(20, frame, boxes)
+    assert Spy.observed == before          # no color sampling once every team is locked
+    assert [i.team for i in ids] == [WHITE] * 3 + [COLOR] * 3
+    assert any(e["event"] == "teams_set" for e in m.events)
 
 
 def test_bytetrack_reports_reactivation():

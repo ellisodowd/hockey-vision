@@ -6,7 +6,7 @@ from typing import Optional
 
 import typer
 
-from hockey_vision.track.registry import ALL_TRACKERS
+from track.registry import ALL_TRACKERS
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 
@@ -35,11 +35,11 @@ def main(
     new_track: float = typer.Option(0.6, "--new-track", help="ByteTrack: min score to start a track."),
     match: float = typer.Option(0.8, "--match", help="ByteTrack: max 1-IoU cost in the first association."),
     buffer: int = typer.Option(30, "--buffer", help="ByteTrack: frames (at 30fps) a lost track is kept for re-association."),
-    # Identity (jersey OCR + team color), see hockey_vision/identify/identity.py
+    # Identity (jersey OCR + team color), see identify/identity.py
     identify: bool = typer.Option(False, "--identify", help="Run the per-track identity state machine (OCR only on tracks whose number is in doubt)."),
-    ocr: str = typer.Option("none", "--ocr", help="OCR backend: none | easyocr. 'none' still runs team color + state tracking."),
+    ocr: str = typer.Option("none", "--ocr", help="OCR backend: none | easyocr | parseq. 'none' still runs team color + state tracking."),
     roster: Optional[Path] = typer.Option(None, "--roster", help='JSON {"home": [..], "away": [..]}; OCR reads not on it are discarded.'),
-    n_teams: int = typer.Option(2, "--n-teams", help="Jersey-color clusters (3 to give refs their own). 0 disables team color."),
+    teams: bool = typer.Option(True, "--teams/--no-teams", help="Split players into a white team (W) and an other-color team (C) by jersey color."),
     ocr_every: int = typer.Option(3, "--ocr-every", help="Min processed frames between OCR attempts on one track."),
     lock_reads: int = typer.Option(3, "--lock-reads", help="Agreeing reads needed to lock a number."),
     min_read_conf: float = typer.Option(0.5, "--min-read-conf", help="Ignore OCR reads below this confidence."),
@@ -60,7 +60,7 @@ def main(
         typer.echo(f"error: roster not found: {roster}", err=True)
         raise typer.Exit(code=2)
 
-    from hockey_vision.track.harness import run_track  # lazy: pulls ultralytics
+    from track.harness import run_track  # lazy: pulls ultralytics
 
     kwargs = None
     if tracker == "bytetrack":
@@ -72,7 +72,7 @@ def main(
             imgsz=imgsz, conf=conf, iou=iou, classes=classes, device=device,
             start=start, end=end, stride=stride, max_frames=max_frames,
             save_video=save_video, video_scale=video_scale, tracker_kwargs=kwargs,
-            identify=identify, ocr=ocr, roster=str(roster) if roster else None, n_teams=n_teams,
+            identify=identify, ocr=ocr, roster=str(roster) if roster else None, teams=teams,
             identity_kwargs=dict(ocr_every=ocr_every, lock_reads=lock_reads,
                                  min_read_conf=min_read_conf, min_box_h=min_box_h),
         )
@@ -82,6 +82,11 @@ def main(
     typer.echo(
         f"done: seq={s['seq']} frames={s['frames_processed']} boxes={s['boxes']} "
         f"ids={s['unique_ids']} mean_len={s['mean_track_len']} ({s['fps']} fps) -> {out}"
+    )
+    t = s["timing"]
+    typer.echo(
+        f"timing: total={t['total_s']}s mean={t['mean_ms_per_frame']}ms/frame "
+        f"(excl. first {t['mean_ms_per_frame_excl_first']}ms) stages={t['mean_ms_by_stage']}"
     )
     if "identity" in s:
         i = s["identity"]

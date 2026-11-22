@@ -34,12 +34,12 @@ from typing import Mapping, Optional
 
 import numpy as np
 
-from hockey_vision.identify.crops import jersey_color, torso_crop
-from hockey_vision.identify.ocr import OCRBackend, OCRRead
-from hockey_vision.identify.roster import Roster
-from hockey_vision.identify.team import TeamAssigner
-from hockey_vision.track.base import TrackEvent
-from hockey_vision.track.matching import iou_matrix
+from identify.crops import jersey_color, torso_crop
+from identify.ocr import OCRBackend, OCRRead
+from identify.roster import Roster
+from identify.team import TeamAssigner
+from track.base import TrackEvent
+from track.matching import iou_matrix
 
 
 class IdState(str, Enum):
@@ -93,7 +93,8 @@ class TrackIdentity:
             return f"#{self.number}{team}"
         if self.state == IdState.VERIFY and self.number is not None:
             return f"#{self.number}?{team}"
-        return f"?{team}"
+        lead, _, _ = self.top()
+        return f"({lead}){team}" if lead is not None else f"?{team}"  # tentative OCR leader
 
 
 class IdentityManager:
@@ -205,9 +206,11 @@ class IdentityManager:
         clean = [k for k, ident in enumerate(idents)
                  if not ident.contested and max_iou[k] <= cfg.clean_iou and heights[k] >= cfg.min_box_h]
 
-        if self.teams is not None:  # color is cheap (a median), so sample every clean frame
+        if self.teams is not None:  # color is cheap (a median); tracks with a locked team skip it
+            wants = getattr(self.teams, "wants_color", lambda _tid: True)
             for k in clean:
-                self.teams.observe(tids[k], jersey_color(frame, tracks[k]))
+                if wants(tids[k]):
+                    self.teams.observe(tids[k], jersey_color(frame, tracks[k]))
 
         # 3) OCR only where the number is still in doubt
         todo, crops = [], []
@@ -228,7 +231,11 @@ class IdentityManager:
 
         # 4) team labels
         if self.teams is not None:
+            was_set = getattr(self.teams, "is_set", False)
             self.teams.step()
+            if not was_set and getattr(self.teams, "is_set", False):
+                self.events.append(dict(frame=frame_idx, track_id=-1, event="teams_set", number=None,
+                                        detail=f"separation={self.teams.separation:.2f}"))
             for ident in idents:
                 ident.team = self.teams.team_of(ident.track_id)
 
@@ -254,7 +261,7 @@ class IdentityManager:
         states = defaultdict(int)
         for ident in self.ids.values():
             states[ident.state.value] += 1
-        return {
+        out = {
             "tracks": len(self.ids),
             "states": dict(states),
             "ocr_crops": self.ocr_crops,
@@ -265,3 +272,6 @@ class IdentityManager:
                 for tid, i in sorted(self.ids.items())
             },
         }
+        if self.teams is not None and hasattr(self.teams, "summary"):
+            out["teams"] = self.teams.summary()
+        return out

@@ -37,7 +37,7 @@ def main(
         typer.echo(f"error: model not found: {model}", err=True)
         raise typer.Exit(code=2)
 
-    from hockey_vision.detect.harness import run_detect  # lazy: pulls ultralytics
+    from detect.harness import run_detect  # lazy: pulls ultralytics
 
     try:
         s = run_detect(
