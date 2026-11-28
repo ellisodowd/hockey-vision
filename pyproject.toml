@@ -25,10 +25,14 @@ hv-detect = "detect.cli:app"
 hv-track = "track.cli:app"
 hv-eval = "eval.cli:app"
 hv-seq = "data.cli:app"
+hv-label = "label.cli:app"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
 py-modules = ["frames", "mot_format", "viz"]
+
+[tool.setuptools.package-data]
+label = ["static/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

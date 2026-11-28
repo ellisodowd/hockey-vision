@@ -26,6 +26,7 @@ All commands take `--help`. A bare model name like `yolo26n.pt` is downloaded by
 | `hv-track` | Detect + track over a clip. Writes `<seq>.txt` (MOT format), `<seq>.mp4`, and `<seq>.json`. |
 | `hv-eval` | Score tracks against ground truth (MOTA, IDF1, IDSW, ...). |
 | `hv-seq` | Cut a game video into a SoccerNet-style sequence folder to annotate. |
+| `hv-label` | Sample frames from game videos, label boxes, team, and jersey number in the browser, and export a YOLO dataset. |
 
 ```
 # same as the explore notebook: 4 evenly spaced frames
@@ -38,6 +39,40 @@ hv-track --source data/cal_vs_ucsd_demo_clip.mp4 --out out/track/ul-botsort --tr
 # once ground truth exists
 hv-eval --gt data/tracking/test --pred out/track/bytetrack --out out/eval/bytetrack.json
 ```
+
+## Labeling data for fine-tuning (`hv-label`)
+
+`hv-label` builds the training data for fine-tuning the detector and the jersey-number reader. Everything runs locally: the labeling page is served on `127.0.0.1` and saves to the project folder as you go.
+
+```
+# 1. Sample 200 frames spread evenly over a game (skip warmup with --start/--end, as seconds or H:MM:SS).
+#    Each frame is pre-labeled with YOLO "person" boxes, so you mostly fix boxes instead of drawing them.
+hv-label add --project data/labeling --video data/ucsd_1106.mp4 --game ucsd_1106 --n 200 --start 0:15:00 --end 2:45:00
+
+# 2. Label in the browser (opens http://127.0.0.1:8765)
+hv-label serve --project data/labeling
+hv-label status --project data/labeling
+
+# 3. Export a YOLO dataset, holding out whole games
+hv-label export --project data/labeling --out datasets/hockey --test-game ucla_1114
+
+# 4. Fine-tune
+python -c "from ultralytics import YOLO; YOLO('yolo26s.pt').train(data='datasets/hockey/hockey.yaml', imgsz=1280, epochs=100)"
+```
+
+**On the labeling page**, for every box:
+- Set the **class** (player, goalie, referee), the **team** (home, away, none), and the **jersey number**, or **Unknown** if it isn't readable.
+- **▶ Clip** (or <kbd>V</kbd>) plays a few seconds around the frame so you can catch a number as the player turns. Labels always stay on the sampled frame.
+- Box everyone on the ice, then **Remove untouched pre-labels** (<kbd>X</kbd>) clears the bench and fan boxes you didn't edit.
+- **Done** (<kbd>Enter</kbd>) only succeeds once every box has a team and a number or Unknown.
+
+The keyboard shortcuts are listed in the page's side panel.
+
+**Rules:** box *every* person on the ice, including tiny or half-hidden ones (draw where the full body would be). Don't box the bench, fans, or off-ice staff. Boxes go from helmet to skates, without the stick. Players climbing over the boards during a line change count as on the ice once their skates touch it.
+
+**Splitting work:** give each labeler their own project folder (e.g. one game each), then merge on export with `--project a --project b ...`. A frame may only appear in one project.
+
+**Output** (`datasets/hockey/`): `images/` and `labels/` in YOLO format (`class x_center y_center w h`, normalized to 0–1; frames with nobody on the ice get an empty label file), `hockey.yaml`, and `identities.csv` with the team and number of every box for OCR training and evaluation. The split is by game: `--test-game` and `--val-game` hold out whole games. Without `--val-game`, the last 15% (`--val-frac`) of each training game's frames, in time order, become validation.
 
 ## Player tracking framework (following SoccerNet-Tracking)
 
@@ -57,7 +92,7 @@ data/tracking/{train,test}/<SEQ>/
     gt/gt.txt             # frame,id,x,y,w,h,conf,-1,-1,-1  (1-based frames)
 ```
 
-To make ground truth, run `hv-seq --video <game.mp4> --out data/tracking/train --start-s 120` (this makes a 30 s clip, like SoccerNet). Annotate `img1/` in CVAT, export as MOT 1.1 into `gt/gt.txt`, and record each id's role, team, and jersey in `gameinfo.ini`.
+To make ground truth, run `hv-seq --video <game.mp4> --out data/tracking/train --start-s 120` (this makes a 30 s clip, like SoccerNet; `--duration` changes the length). Annotate `img1/` in CVAT, export as MOT 1.1 into `gt/gt.txt`, and record each id's role, team, and jersey in `gameinfo.ini`.
 
 ### Player identity: jersey number + team color
 

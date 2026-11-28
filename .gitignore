@@ -1,4 +1,4 @@
-data/
+/data/
 *.pt
 .venv/
 __pycache__/
@@ -12,3 +12,4 @@ runs/
 out/
 *.egg-info/
 .pytest_cache/
+datasets/

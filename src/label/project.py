@@ -1,0 +1,146 @@
+"""A labeling project: sampled frames from one or more game videos plus their box labels.
+
+Layout on disk::
+
+    <project>/
+        project.json        # videos, frames, boxes (this module)
+        frames/<frame_id>.jpg
+
+Each box carries a class, a team, and a jersey number. The number is ``None`` while it has not
+been labeled yet and the string ``"unknown"`` when the labeler decided it is not visible, so the
+two cases never get mixed up.
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Optional
+
+PROJECT_FILE = "project.json"
+FRAMES_DIR = "frames"
+
+CLASSES = ["player", "goalie", "referee"]  # YOLO class ids are indices into this list
+TEAMS = ["home", "away", "none"]           # "none" = referee / not on a team
+VISIBILITY = ["full", "partial", "guess"]
+STATUSES = ["todo", "done"]
+UNKNOWN = "unknown"
+
+
+class LabelError(ValueError):
+    pass
+
+
+def frame_id_for(game: str, frame: int) -> str:
+    return f"{game}_{frame:07d}"
+
+
+def new_project(classes: Optional[list[str]] = None) -> dict[str, Any]:
+    return {"version": 1, "classes": list(classes or CLASSES), "videos": {}, "frames": []}
+
+
+def load_project(project_dir: str | Path) -> dict[str, Any]:
+    p = Path(project_dir) / PROJECT_FILE
+    if not p.exists():
+        return new_project()
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def save_project(project_dir: str | Path, project: dict[str, Any]) -> Path:
+    """Write project.json atomically, so a crash mid-save never leaves a half-written file."""
+    d = Path(project_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".project.", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(project, f, indent=1)
+        os.replace(tmp, d / PROJECT_FILE)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return d / PROJECT_FILE
+
+
+def find_frame(project: dict[str, Any], frame_id: str) -> dict[str, Any]:
+    for fr in project["frames"]:
+        if fr["id"] == frame_id:
+            return fr
+    raise LabelError(f"no frame {frame_id!r}")
+
+
+def clean_box(box: dict[str, Any], classes: list[str], width: int, height: int) -> dict[str, Any]:
+    """Validate one box from the UI and return it in canonical form."""
+    try:
+        x1, y1, x2, y2 = (float(v) for v in box["xyxy"])
+    except (KeyError, TypeError, ValueError):
+        raise LabelError("box needs xyxy: [x1, y1, x2, y2]")
+    x1, x2 = sorted((max(0.0, min(width, x1)), max(0.0, min(width, x2))))
+    y1, y2 = sorted((max(0.0, min(height, y1)), max(0.0, min(height, y2))))
+    if x2 - x1 < 1 or y2 - y1 < 1:
+        raise LabelError("box is empty after clipping to the image")
+
+    cls = box.get("cls")
+    if cls not in classes:
+        raise LabelError(f"cls must be one of {classes}, got {cls!r}")
+    team = box.get("team")
+    if team is not None and team not in TEAMS:
+        raise LabelError(f"team must be one of {TEAMS} or null, got {team!r}")
+    number = box.get("number")
+    if number is not None and number != UNKNOWN:
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            raise LabelError(f"number must be 0-99, 'unknown', or null, got {number!r}")
+        if not 0 <= number <= 99:
+            raise LabelError(f"number must be 0-99, got {number}")
+    vis = box.get("visibility")
+    if vis is not None and vis not in VISIBILITY:
+        raise LabelError(f"visibility must be one of {VISIBILITY} or null, got {vis!r}")
+    return {
+        "id": int(box.get("id") or 0),
+        "cls": cls,
+        "xyxy": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+        "team": team,
+        "number": number,
+        "visibility": vis,
+        "source": box.get("source") if box.get("source") in ("yolo", "human") else "human",
+    }
+
+
+def incomplete_boxes(frame: dict[str, Any]) -> list[str]:
+    """Reasons a frame can't be marked done yet: every box needs a team and a number (or 'unknown')."""
+    out = []
+    for i, b in enumerate(frame["boxes"], 1):
+        missing = [k for k in ("team", "number") if b.get(k) is None]
+        if missing:
+            out.append(f"box {i} ({b['cls']}) is missing {' and '.join(missing)}")
+    return out
+
+
+def update_frame(project: dict[str, Any], frame_id: str, boxes: list[dict], status: str) -> dict[str, Any]:
+    """Replace a frame's boxes and status. A frame only becomes 'done' when every box is complete."""
+    fr = find_frame(project, frame_id)
+    if status not in STATUSES:
+        raise LabelError(f"status must be one of {STATUSES}")
+    vid = project["videos"][fr["video"]]
+    cleaned = [clean_box(b, project["classes"], vid["width"], vid["height"]) for b in boxes]
+    for i, b in enumerate(cleaned, 1):
+        b["id"] = i
+    new = {**fr, "boxes": cleaned, "status": status}
+    if status == "done":
+        problems = incomplete_boxes(new)
+        if problems:
+            raise LabelError("can't mark done: " + "; ".join(problems))
+    fr.update(new)
+    return fr
+
+
+def progress(project: dict[str, Any]) -> dict[str, Any]:
+    by_game: dict[str, dict[str, int]] = {}
+    for fr in project["frames"]:
+        g = by_game.setdefault(fr["video"], {"done": 0, "total": 0})
+        g["total"] += 1
+        g["done"] += fr["status"] == "done"
+    done = sum(g["done"] for g in by_game.values())
+    return {"done": done, "total": len(project["frames"]), "by_game": by_game}
