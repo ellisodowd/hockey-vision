@@ -1,0 +1,708 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hockey Labeler</title>
+<style>
+:root{--bg:#14161a;--panel:#1d2026;--line:#2f333b;--fg:#e7e7e7;--muted:#9aa2ad;--accent:#5aa0f0;
+  --home:#4c9bff;--away:#ff9f43;--none:#b8b8b8;--unset:#ffffff;--bad:#ff6b6b;--ok:#5ad19a}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif}
+#app{display:grid;grid-template-rows:auto 1fr;grid-template-columns:1fr 320px;height:100vh}
+header{grid-column:1/3;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line)}
+header .sp{flex:1}
+button,select,input{font:inherit;color:var(--fg);background:#262a31;border:1px solid var(--line);border-radius:6px;padding:4px 9px}
+button{cursor:pointer}button:hover{border-color:var(--accent)}
+button.on{background:var(--accent);border-color:var(--accent);color:#08121f;font-weight:600}
+button.primary{background:var(--ok);border-color:var(--ok);color:#06140d;font-weight:600}
+button:disabled{opacity:.4;cursor:default}
+#stage{position:relative;overflow:hidden;background:#000}
+canvas{display:block;width:100%;height:100%;cursor:crosshair}
+#clip{position:absolute;inset:0;display:none;background:#000e;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:12px}
+#clip video{max-width:100%;max-height:calc(100% - 50px)}
+#clip .bar{display:flex;gap:8px;align-items:center}
+aside{background:var(--panel);border-left:1px solid var(--line);overflow-y:auto;padding:12px}
+aside h3{margin:14px 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:4px 0}
+.row label{width:72px;color:var(--muted)}
+#num{width:70px}
+#boxes{list-style:none;margin:0;padding:0;max-height:220px;overflow-y:auto}
+#boxes li{display:flex;gap:8px;padding:3px 6px;border-radius:5px;cursor:pointer}
+#boxes li.sel{background:#2b3a52}
+#boxes li .dot{width:10px;height:10px;border-radius:50%;margin-top:5px;flex:0 0 auto}
+#boxes li.bad{color:var(--bad)}
+#msg{min-height:20px;font-size:13px}
+#msg.err{color:var(--bad)}#msg.ok{color:var(--ok)}
+.status{padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600}
+.status.todo{background:#3b3320;color:#f3c969}.status.done{background:#183526;color:var(--ok)}
+kbd{background:#262a31;border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:12px}
+.keys{font-size:12.5px;color:var(--muted);line-height:1.9}
+.rules{font-size:12.5px;color:var(--muted);padding-left:18px;margin:4px 0}
+.muted{color:var(--muted)}
+.modal{position:fixed;inset:0;background:#000a;display:none;align-items:flex-start;justify-content:center;padding:40px 16px;z-index:10;overflow-y:auto}
+.modal.open{display:flex}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 22px;width:min(760px,100%);position:relative}
+.card h2{margin:0 0 4px;font-size:18px}.card h4{margin:16px 0 6px;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.card .x{position:absolute;top:12px;right:12px}
+.vlist{display:flex;flex-direction:column;gap:6px;max-height:300px;overflow-y:auto}
+.vrow{display:flex;gap:10px;align-items:center;padding:8px 10px;border:1px solid var(--line);border-radius:8px;cursor:pointer;text-align:left;background:#22262d;width:100%}
+.vrow.sel{border-color:var(--accent);background:#22324a}.vrow[disabled]{opacity:.5;cursor:default}
+.vrow .nm{font-weight:600;flex:1;overflow-wrap:anywhere}.vrow .meta{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.tag{font-size:11.5px;padding:1px 7px;border-radius:9px;background:#183526;color:var(--ok);white-space:nowrap}
+.form{display:grid;grid-template-columns:150px 1fr;gap:8px 12px;align-items:center;margin-top:6px}
+.form .hint{grid-column:2;color:var(--muted);font-size:12.5px;margin-top:-4px}
+.form input[type=text],.form input[type=number]{width:100%}
+.bar{height:8px;background:#262a31;border-radius:5px;overflow:hidden;margin-top:8px}.bar>div{height:100%;background:var(--accent);width:0;transition:width .2s}
+table.splits{width:100%;border-collapse:collapse;margin-top:4px}table.splits td,table.splits th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
+pre.cmd{white-space:pre-wrap;background:#111316;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12.5px}
+.steps{padding-left:20px;line-height:1.9}.steps kbd{font-size:13px}
+.empty{position:absolute;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:var(--muted);text-align:center;padding:20px}
+.empty.show{display:flex}.empty b{color:var(--fg);font-size:18px}
+@media (max-width:900px){#app{grid-template-columns:1fr;grid-template-rows:auto 60vh auto}aside{border-left:0;border-top:1px solid var(--line)}}
+</style>
+</head>
+<body>
+<div id="app">
+<header>
+  <b>Hockey labeler</b>
+  <button id="gamesBtn" title="Add game videos to label">＋ Games</button>
+  <span id="progress" class="muted"></span>
+  <button id="prev" title="Previous frame (←)">◀</button>
+  <select id="frameSel"></select>
+  <button id="next" title="Next frame (→)">▶</button>
+  <button id="nextTodo" title="Next unfinished frame">Next todo</button>
+  <select id="filter"><option value="all">All frames</option><option value="todo">Todo only</option><option value="done">Done only</option></select>
+  <span id="frameStatus" class="status todo">todo</span>
+  <span class="sp"></span>
+  <label class="muted">clip ±<input id="ctx" type="number" min="0.5" max="15" step="0.5" value="3" style="width:56px">s</label>
+  <button id="play" title="Play the clip around this frame (V)">▶ Clip</button>
+  <button id="fit" title="Fit image (F)">Fit</button>
+  <button id="done" class="primary" title="Mark done and go to next (Enter)">Done ✓</button>
+  <button id="exportBtn" title="Export a training dataset">Export</button>
+  <button id="helpBtn" title="How to label">?</button>
+</header>
+
+<div id="stage">
+  <canvas id="cv"></canvas>
+  <div id="empty" class="empty"><b>No frames to label yet</b>Add a game video to get started.<button class="primary" id="emptyAdd">＋ Add a game</button></div>
+  <div id="clip">
+    <video id="vid" controls muted playsinline preload="auto"></video>
+    <div class="bar">
+      <span id="clipInfo" class="muted"></span>
+      <button id="clipFrame" title="Pause the video at the moment of the labeled frame">Pause at frame</button>
+      <button id="clipClose" class="primary">Back to boxes (Esc / V)</button>
+    </div>
+  </div>
+</div>
+
+<aside>
+  <div id="msg"></div>
+  <h3>Selected box</h3>
+  <div id="editor">
+    <div class="row"><label>Class</label><span id="clsBtns"></span></div>
+    <div class="row"><label>Team</label><span id="teamBtns"></span></div>
+    <div class="row"><label>Number</label>
+      <input id="num" inputmode="numeric" maxlength="2" placeholder="—">
+      <button id="unk" title="Number not visible (U)">Unknown</button>
+      <button id="clearNum" title="Not labeled yet">Clear</button>
+    </div>
+    <div class="row"><label>Visible</label><span id="visBtns"></span></div>
+    <div class="row"><button id="del">Delete box (Del)</button></div>
+  </div>
+  <p id="noSel" class="muted">Click a box to edit it, or drag on the image to draw one.</p>
+
+  <h3>Boxes in this frame <span id="boxCount"></span></h3>
+  <div class="row"><button id="purge" title="Delete pre-labels you haven't edited (bench, fans...). Edit the real players first. (X)">Remove untouched pre-labels</button></div>
+  <ul id="boxes"></ul>
+
+  <h3>Rules</h3>
+  <ul class="rules">
+    <li>Box <b>every</b> person on the ice, even tiny or half-hidden ones (draw where the full body would be).</li>
+    <li><b>Don't</b> box the bench, fans or off-ice staff. Delete pre-labels on them.</li>
+    <li>Helmet to skates, no stick.</li>
+    <li>Number not readable, even in the clip? Mark <b>Unknown</b>.</li>
+    <li>Only press Done when every on-ice person has a complete box.</li>
+  </ul>
+
+  <h3>Keys</h3>
+  <div class="keys">
+    <kbd>drag</kbd> draw box · <kbd>drag box</kbd> move · <kbd>drag corner</kbd> resize<br>
+    <kbd>scroll</kbd> zoom · <kbd>space</kbd>+drag or right-drag pan · <kbd>F</kbd> fit<br>
+    <kbd>Tab</kbd> next box · <kbd>⇧1</kbd><kbd>⇧2</kbd><kbd>⇧3</kbd> class<br>
+    <kbd>H</kbd> home · <kbd>A</kbd> away · <kbd>N</kbd> no team<br>
+    <kbd>0-9</kbd> type number · <kbd>U</kbd> unknown · <kbd>Del</kbd> delete<br>
+    <kbd>V</kbd> play / close clip · <kbd>←</kbd><kbd>→</kbd> frames · <kbd>Enter</kbd> done + next<br>
+    <kbd>X</kbd> remove untouched pre-labels · <kbd>Ctrl/⌘ Z</kbd> undo
+  </div>
+</aside>
+</div>
+
+<div id="modal" class="modal"><div class="card"><button class="x" id="modalX">✕</button><div id="modalBody"></div></div></div>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const cv = $("#cv"), ctx = cv.getContext("2d");
+const TEAM_COLOR = {home:"--home", away:"--away", none:"--none"};
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+let P = null;            // project from the server
+let order = [];          // indices into P.frames shown in the selector (after filtering)
+let cur = -1;            // index into P.frames
+let boxes = [];          // working copy of the current frame's boxes
+let sel = -1;            // selected box index
+let img = new Image();
+let view = {s:1, ox:0, oy:0};
+let drag = null;         // {mode:'draw'|'move'|'resize'|'pan', ...}
+let spaceDown = false;
+let history = [];
+let saveTimer = null, saving = Promise.resolve();
+
+// ------------------------------------------------------------------ server
+async function api(method, url, body){
+  const r = await fetch(url, {method, keepalive: method !== "GET", headers:{"Content-Type":"application/json"}, body: body && JSON.stringify(body)});
+  const j = await r.json();
+  if(!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function msg(text, kind=""){ const m=$("#msg"); m.textContent=text; m.className=kind; }
+
+async function load(){
+  P = await api("GET", "/api/project");
+  buildButtons();
+  applyFilter();
+  refreshHeader(); refreshPanel();
+  if(!P.frames.length){ showEmpty(true); openGames(); return; }
+  const firstTodo = P.frames.findIndex(f => f.status !== "done");
+  await openFrame(firstTodo >= 0 ? firstTodo : 0);
+  maybeHelp();
+}
+function showEmpty(on){ $("#empty").classList.toggle("show", on); }
+async function reloadProject(){
+  const keep = frame() ? frame().id : null;
+  P = await api("GET", "/api/project");
+  applyFilter(); refreshHeader();
+  if(!P.frames.length) return;
+  showEmpty(false);
+  const i = keep ? P.frames.findIndex(f => f.id === keep) : -1;
+  if(i >= 0){ cur = i; $("#frameSel").value = i; }
+  else { cur = -1; const t = P.frames.findIndex(f => f.status !== "done"); await openFrame(t >= 0 ? t : 0); }
+}
+
+function frame(){ return P.frames[cur]; }
+
+function scheduleSave(status){
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => save(status), 350);
+}
+function save(status){
+  clearTimeout(saveTimer);
+  const f = frame(); if(!f) return saving;
+  const st = status || f.status;
+  const payload = {boxes: boxes.map(b => ({...b})), status: st};
+  const id = f.id;
+  saving = saving.then(async () => {
+    try{
+      const r = await api("PUT", `/api/frames/${id}`, payload);
+      Object.assign(P.frames.find(x => x.id === id), r.frame);
+      P.progress = r.progress;
+      refreshHeader();
+      return true;
+    }catch(e){
+      if(st === "done"){
+        // An edit made a done frame incomplete: keep the edit, demote the frame to todo.
+        const r = await api("PUT", `/api/frames/${id}`, {...payload, status:"todo"});
+        Object.assign(P.frames.find(x => x.id === id), r.frame);
+        P.progress = r.progress; refreshHeader();
+      }
+      msg(e.message, "err");
+      return false;
+    }
+  });
+  return saving;
+}
+
+// ------------------------------------------------------------------ frames
+function applyFilter(){
+  const f = $("#filter").value;
+  order = P.frames.map((_, i) => i).filter(i => f === "all" || (P.frames[i].status === "done") === (f === "done"));
+  const s = $("#frameSel"); s.innerHTML = "";
+  for(const i of order){
+    const fr = P.frames[i];
+    const o = document.createElement("option");
+    o.value = i;
+    o.textContent = `${fr.status === "done" ? "✓" : "·"} ${fr.video} ${fmtTime(fr.t)} (#${fr.frame})`;
+    s.appendChild(o);
+  }
+  if(cur >= 0) s.value = cur;
+}
+function fmtTime(t){
+  const h = Math.floor(t/3600), m = Math.floor(t%3600/60), s = (t%60).toFixed(1).padStart(4,"0");
+  return h ? `${h}:${String(m).padStart(2,"0")}:${s}` : `${m}:${s}`;
+}
+
+async function openFrame(i){
+  if(i < 0 || i >= P.frames.length) return;
+  if(document.activeElement === $("#num")) $("#num").blur();
+  if(cur >= 0) await save();
+  cur = i; sel = -1; history = [];
+  boxes = JSON.parse(JSON.stringify(frame().boxes));
+  $("#frameSel").value = i;
+  closeClip();
+  img = new Image();
+  img.onload = () => { fit(); draw(); };
+  img.src = `/img/${frame().id}.jpg`;
+  msg("");
+  refreshHeader(); refreshPanel();
+}
+function step(d){
+  const pos = order.indexOf(cur);
+  const next = order[pos + d];
+  if(next !== undefined) openFrame(next);
+}
+function nextTodo(){
+  const n = P.frames.length;
+  for(let k = 1; k <= n; k++){
+    const i = (cur + k) % n;
+    if(P.frames[i].status !== "done") return openFrame(i);
+  }
+  msg("Every frame is done 🎉", "ok");
+}
+
+async function markDone(){
+  const ok = await save("done");
+  if(ok){ msg("Saved as done.", "ok"); applyFilter(); nextTodo(); }
+}
+
+function refreshHeader(){
+  const p = P.progress;
+  $("#progress").textContent = `${p.done}/${p.total} done`;
+  const st = frame() ? frame().status : "todo";
+  const el = $("#frameStatus"); el.textContent = st; el.className = "status " + st;
+  const opt = $("#frameSel").querySelector(`option[value="${cur}"]`);
+  if(opt && frame()) opt.textContent = `${st === "done" ? "✓" : "·"} ${frame().video} ${fmtTime(frame().t)} (#${frame().frame})`;
+}
+
+// ------------------------------------------------------------------ editing
+function snapshot(){ history.push(JSON.stringify(boxes)); if(history.length > 100) history.shift(); }
+function undo(){
+  if(!history.length) return;
+  boxes = JSON.parse(history.pop()); sel = Math.min(sel, boxes.length - 1);
+  changed(false);
+}
+function changed(snap=true){ refreshPanel(); draw(); scheduleSave(); }
+
+function setField(k, v, i = sel){
+  if(i < 0 || !boxes[i]) return;
+  snapshot(); boxes[i][k] = v; boxes[i].source = "human";
+  changed();
+}
+function deleteSel(){
+  if(sel < 0) return;
+  snapshot(); boxes.splice(sel, 1); sel = Math.min(sel, boxes.length - 1); changed();
+}
+
+function buildButtons(){
+  const mk = (host, values, field, labels) => {
+    host.innerHTML = "";
+    values.forEach((v, i) => {
+      const b = document.createElement("button");
+      b.textContent = labels ? labels[i] : v; b.dataset.v = v;
+      b.onclick = () => setField(field, v);
+      host.appendChild(b);
+    });
+  };
+  mk($("#clsBtns"), P.classes, "cls", P.classes.map((c, i) => `⇧${i+1} ${c}`));
+  mk($("#teamBtns"), P.teams, "team", ["H home", "A away", "N none"]);
+  mk($("#visBtns"), P.visibility, "visibility");
+}
+
+function incomplete(b){ return b.team == null || b.number == null; }
+function numText(b){ return b.number == null ? "?" : b.number === "unknown" ? "unk" : "#" + b.number; }
+
+function refreshPanel(){
+  const has = sel >= 0 && boxes[sel];
+  $("#editor").style.display = has ? "" : "none";
+  $("#noSel").style.display = has ? "none" : "";
+  if(has){
+    const b = boxes[sel];
+    for(const [host, k] of [["#clsBtns","cls"],["#teamBtns","team"],["#visBtns","visibility"]])
+      $(host).querySelectorAll("button").forEach(x => x.classList.toggle("on", x.dataset.v === b[k]));
+    if(document.activeElement !== $("#num")) $("#num").value = typeof b.number === "number" ? b.number : "";
+    $("#num").placeholder = b.number === "unknown" ? "unknown" : "—";
+    $("#unk").classList.toggle("on", b.number === "unknown");
+  }
+  const ul = $("#boxes"); ul.innerHTML = "";
+  boxes.forEach((b, i) => {
+    const li = document.createElement("li");
+    li.className = (i === sel ? "sel " : "") + (incomplete(b) ? "bad" : "");
+    li.innerHTML = `<span class="dot" style="background:${color(b)}"></span><span>${i+1}. ${b.cls} · ${b.team || "no team?"} · ${numText(b)}${b.source === "yolo" ? ' <span class="muted">(pre-label)</span>' : ""}</span>`;
+    li.onclick = () => { sel = i; refreshPanel(); draw(); };
+    ul.appendChild(li);
+  });
+  const bad = boxes.filter(incomplete).length;
+  $("#boxCount").textContent = `(${boxes.length}${bad ? `, ${bad} incomplete` : ""})`;
+}
+
+// ------------------------------------------------------------------ canvas
+function resize(){
+  const r = cv.getBoundingClientRect(), d = devicePixelRatio || 1;
+  cv.width = Math.round(r.width * d); cv.height = Math.round(r.height * d);
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  draw();
+}
+function fit(){
+  if(!img.naturalWidth) return;
+  const r = cv.getBoundingClientRect();
+  const s = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+  view = {s, ox:(r.width - img.naturalWidth*s)/2, oy:(r.height - img.naturalHeight*s)/2};
+  draw();
+}
+const toImg = (x, y) => [(x - view.ox) / view.s, (y - view.oy) / view.s];
+const toScr = (x, y) => [x * view.s + view.ox, y * view.s + view.oy];
+function color(b){ return b.team ? css(TEAM_COLOR[b.team]) : css("--unset"); }
+
+function draw(){
+  const r = cv.getBoundingClientRect();
+  ctx.clearRect(0, 0, r.width, r.height);
+  if(img.naturalWidth) ctx.drawImage(img, view.ox, view.oy, img.naturalWidth*view.s, img.naturalHeight*view.s);
+  boxes.forEach((b, i) => {
+    const [x1, y1] = toScr(b.xyxy[0], b.xyxy[1]), [x2, y2] = toScr(b.xyxy[2], b.xyxy[3]);
+    ctx.lineWidth = i === sel ? 3 : 1.6;
+    ctx.strokeStyle = color(b);
+    ctx.setLineDash(incomplete(b) ? [5, 3] : []);
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    ctx.setLineDash([]);
+    const label = `${b.cls[0].toUpperCase()} ${numText(b)}`;
+    ctx.font = "600 11px system-ui";
+    const w = ctx.measureText(label).width + 6;
+    ctx.fillStyle = color(b); ctx.fillRect(x1, y1 - 14, w, 14);
+    ctx.fillStyle = "#000"; ctx.fillText(label, x1 + 3, y1 - 3);
+    if(i === sel) for(const [hx, hy] of [[x1,y1],[x2,y1],[x1,y2],[x2,y2]]){
+      ctx.fillStyle = "#fff"; ctx.fillRect(hx - 4, hy - 4, 8, 8);
+    }
+  });
+  if(drag && drag.mode === "draw"){
+    const [x1, y1] = toScr(drag.x0, drag.y0), [x2, y2] = toScr(drag.x1, drag.y1);
+    ctx.strokeStyle = "#fff"; ctx.setLineDash([4, 3]); ctx.lineWidth = 1.5;
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1); ctx.setLineDash([]);
+  }
+}
+
+function hit(mx, my){
+  // Returns {i, corner} for a corner handle of the selected box, or {i} for the smallest box under the cursor.
+  if(sel >= 0 && boxes[sel]){
+    const b = boxes[sel];
+    const corners = [[0,1],[2,1],[0,3],[2,3]];
+    for(let c = 0; c < 4; c++){
+      const [sx, sy] = toScr(b.xyxy[corners[c][0]], b.xyxy[corners[c][1]]);
+      if(Math.abs(sx - mx) <= 7 && Math.abs(sy - my) <= 7) return {i: sel, corner: corners[c]};
+    }
+  }
+  const [x, y] = toImg(mx, my);
+  let best = -1, area = Infinity;
+  boxes.forEach((b, i) => {
+    if(x >= b.xyxy[0] && x <= b.xyxy[2] && y >= b.xyxy[1] && y <= b.xyxy[3]){
+      const a = (b.xyxy[2]-b.xyxy[0]) * (b.xyxy[3]-b.xyxy[1]);
+      if(a < area){ area = a; best = i; }
+    }
+  });
+  return best >= 0 ? {i: best} : null;
+}
+
+function mpos(e){ const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+cv.addEventListener("contextmenu", e => e.preventDefault());
+cv.addEventListener("mousedown", e => {
+  const [mx, my] = mpos(e);
+  if(e.button === 2 || e.button === 1 || spaceDown){ drag = {mode:"pan", mx, my, ox:view.ox, oy:view.oy}; return; }
+  const h = hit(mx, my);
+  const [x, y] = toImg(mx, my);
+  if(h && h.corner){ snapshot(); drag = {mode:"resize", i:h.i, corner:h.corner}; }
+  else if(h){ sel = h.i; snapshot(); drag = {mode:"move", i:h.i, x, y, orig:[...boxes[h.i].xyxy], moved:false}; refreshPanel(); }
+  else { drag = {mode:"draw", x0:x, y0:y, x1:x, y1:y}; }
+  draw();
+});
+window.addEventListener("mousemove", e => {
+  if(!drag) return;
+  const [mx, my] = mpos(e);
+  const [x, y] = toImg(mx, my);
+  const W = img.naturalWidth, H = img.naturalHeight, clamp = (v, hi) => Math.max(0, Math.min(hi, v));
+  if(drag.mode === "pan"){ view.ox = drag.ox + mx - drag.mx; view.oy = drag.oy + my - drag.my; }
+  else if(drag.mode === "draw"){ drag.x1 = clamp(x, W); drag.y1 = clamp(y, H); }
+  else if(drag.mode === "move"){
+    const dx = x - drag.x, dy = y - drag.y, o = drag.orig;
+    const bw = o[2]-o[0], bh = o[3]-o[1];
+    const nx = clamp(o[0] + dx, W - bw), ny = clamp(o[1] + dy, H - bh);
+    boxes[drag.i].xyxy = [nx, ny, nx + bw, ny + bh]; boxes[drag.i].source = "human"; drag.moved = true;
+  } else if(drag.mode === "resize"){
+    const b = boxes[drag.i].xyxy;
+    b[drag.corner[0]] = clamp(x, W); b[drag.corner[1]] = clamp(y, H); boxes[drag.i].source = "human";
+  }
+  draw();
+});
+window.addEventListener("mouseup", () => {
+  if(!drag) return;
+  const d = drag; drag = null;
+  if(d.mode === "draw"){
+    const x1 = Math.min(d.x0, d.x1), x2 = Math.max(d.x0, d.x1), y1 = Math.min(d.y0, d.y1), y2 = Math.max(d.y0, d.y1);
+    if((x2 - x1) * view.s > 4 && (y2 - y1) * view.s > 4){
+      snapshot();
+      boxes.push({id:0, cls:P.classes[0], xyxy:[x1,y1,x2,y2], team:null, number:null, visibility:null, source:"human"});
+      sel = boxes.length - 1; changed();
+    } else { sel = -1; refreshPanel(); draw(); }
+  } else if(d.mode === "resize"){
+    const b = boxes[d.i].xyxy;
+    boxes[d.i].xyxy = [Math.min(b[0],b[2]), Math.min(b[1],b[3]), Math.max(b[0],b[2]), Math.max(b[1],b[3])];
+    changed();
+  } else if(d.mode === "move"){
+    if(d.moved) changed(); else history.pop();
+  }
+});
+cv.addEventListener("wheel", e => {
+  e.preventDefault();
+  const [mx, my] = mpos(e);
+  const k = Math.exp(-e.deltaY * 0.0015);
+  const s = Math.max(0.05, Math.min(40, view.s * k));
+  view.ox = mx - (mx - view.ox) * s / view.s; view.oy = my - (my - view.oy) * s / view.s; view.s = s;
+  draw();
+}, {passive:false});
+
+// ------------------------------------------------------------------ clip
+const vid = $("#vid");
+let clipT = 0;
+function playClip(){
+  const f = frame(); if(!f) return;
+  const c = Math.max(0.5, parseFloat($("#ctx").value) || 3);
+  clipT = f.t;
+  $("#clip").style.display = "flex";
+  $("#clipInfo").textContent = `${f.video} ${fmtTime(f.t - c)} – ${fmtTime(f.t + c)}. Labels stay on the frame at ${fmtTime(f.t)}.`;
+  const src = `/video/${encodeURIComponent(f.video)}`;
+  const start = () => { vid.currentTime = Math.max(0, f.t - c); vid.play().catch(() => {}); };
+  if(!vid.src.endsWith(src)){ vid.src = src; vid.onloadedmetadata = start; } else start();
+  vid.ontimeupdate = () => { if(vid.currentTime > clipT + c) vid.currentTime = Math.max(0, clipT - c); };
+  vid.onerror = () => msg("The browser can't play this video file (try Chrome or Safari).", "err");
+}
+function closeClip(){ $("#clip").style.display = "none"; vid.pause(); }
+$("#play").onclick = playClip;
+$("#clipClose").onclick = closeClip;
+$("#clipFrame").onclick = () => { vid.pause(); vid.currentTime = clipT; };
+
+// ------------------------------------------------------------------ inputs
+$("#prev").onclick = () => step(-1);
+$("#next").onclick = () => step(1);
+$("#nextTodo").onclick = nextTodo;
+$("#frameSel").onchange = e => openFrame(+e.target.value);
+$("#filter").onchange = applyFilter;
+$("#fit").onclick = fit;
+$("#done").onclick = markDone;
+$("#del").onclick = deleteSel;
+function purge(){
+  const n = boxes.filter(b => b.source === "yolo").length;
+  if(!n) return msg("No untouched pre-labels left.");
+  snapshot(); boxes = boxes.filter(b => b.source !== "yolo"); sel = -1; changed();
+  msg(`Removed ${n} untouched pre-label${n > 1 ? "s" : ""} (Ctrl/⌘Z to undo).`, "ok");
+}
+$("#purge").onclick = purge;
+$("#unk").onclick = () => setField("number", "unknown");
+$("#clearNum").onclick = () => setField("number", null);
+$("#num").addEventListener("input", e => {
+  e.target.value = e.target.value.replace(/\D/g, "").slice(0, 2);
+});
+// The number box is bound to the box (and frame) that was selected when it got focus: clicking
+// another box blurs the input *after* the click changed the selection.
+let numTarget = null;
+$("#num").addEventListener("focus", () => { numTarget = {frame: cur, box: boxes[sel]}; });
+$("#num").addEventListener("change", e => {
+  const v = e.target.value, t = numTarget;
+  if(v === "" || !t || t.frame !== cur) return;
+  setField("number", parseInt(v, 10), boxes.indexOf(t.box));
+});
+$("#num").addEventListener("keydown", e => {
+  if(e.key === "Enter" || e.key === "Tab" || e.key === "Escape"){
+    e.preventDefault(); e.target.blur();
+    if(e.key === "Tab") cycle(e.shiftKey ? -1 : 1);
+  }
+  e.stopPropagation();
+});
+function cycle(d){
+  if(!boxes.length) return;
+  sel = sel < 0 ? 0 : (sel + d + boxes.length) % boxes.length;
+  refreshPanel(); draw();
+}
+
+window.addEventListener("keydown", e => {
+  if(modalOpen()){ if(e.key === "Escape") closeModal(); return; }
+  if(e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  const k = e.key;
+  if(k === " "){ spaceDown = true; e.preventDefault(); return; }
+  if((e.metaKey || e.ctrlKey) && k.toLowerCase() === "z"){ e.preventDefault(); undo(); return; }
+  if(e.metaKey || e.ctrlKey || e.altKey) return;
+  if(k === "Escape"){ if($("#clip").style.display === "flex") closeClip(); else { sel = -1; refreshPanel(); draw(); } return; }
+  if(k === "ArrowRight"){ e.preventDefault(); step(1); return; }
+  if(k === "ArrowLeft"){ e.preventDefault(); step(-1); return; }
+  if(k === "Enter"){ e.preventDefault(); markDone(); return; }
+  if(k === "Tab"){ e.preventDefault(); cycle(e.shiftKey ? -1 : 1); return; }
+  if(k === "v" || k === "V"){ if($("#clip").style.display === "flex") closeClip(); else playClip(); return; }
+  if(k === "f" || k === "F"){ fit(); return; }
+  if(k === "x" || k === "X"){ purge(); return; }
+  if(sel < 0) return;
+  if(k === "Delete" || k === "Backspace"){ e.preventDefault(); deleteSel(); return; }
+  const lower = k.toLowerCase();
+  if(lower === "h") return setField("team", "home");
+  if(lower === "a") return setField("team", "away");
+  if(lower === "n") return setField("team", "none");
+  if(lower === "u") return setField("number", "unknown");
+  if(/^[0-9]$/.test(k)){
+    // 1-3 pick a class only with Shift held; otherwise digits start typing the jersey number.
+    e.preventDefault();
+    const n = $("#num"); n.focus(); n.value = k;
+    return;
+  }
+});
+window.addEventListener("keydown", e => {
+  // Shift+1/2/3 -> class (layout-independent via e.code)
+  if(modalOpen() || e.target.tagName === "INPUT" || sel < 0 || !e.shiftKey) return;
+  const m = /^Digit([1-9])$/.exec(e.code);
+  if(m && P.classes[+m[1] - 1]){ e.preventDefault(); setField("cls", P.classes[+m[1] - 1]); }
+}, true);
+window.addEventListener("keyup", e => { if(e.key === " ") spaceDown = false; });
+window.addEventListener("resize", () => { resize(); });
+window.addEventListener("pagehide", () => { if(cur >= 0 && saveTimer) save(); });
+
+// ------------------------------------------------------------------ dialogs
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const modalOpen = () => $("#modal").classList.contains("open");
+function openModal(html){ $("#modalBody").innerHTML = html; $("#modal").classList.add("open"); }
+function closeModal(){ $("#modal").classList.remove("open"); if(P && !P.frames.length) showEmpty(true); }
+$("#modalX").onclick = closeModal;
+$("#modal").addEventListener("mousedown", e => { if(e.target.id === "modal") closeModal(); });
+const hms = s => { s = Math.max(0, Math.round(s)); return `${Math.floor(s/3600)}:${String(Math.floor(s%3600/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`; };
+
+let chosen = null;
+async function openGames(){
+  openModal(`<h2>Add a game</h2><p class="muted">Pick a video from <code id="dataDir">data/</code>. Frames are spread evenly over the time range you choose and pre-labeled by YOLO.</p>
+    <div id="vlist" class="vlist"><span class="muted">Looking for videos…</span></div><div id="addForm"></div>`);
+  let r;
+  try{ r = await api("GET", "/api/videos"); }catch(e){ $("#vlist").textContent = e.message; return; }
+  $("#dataDir").textContent = r.data_dir;
+  if(!r.videos.length){
+    $("#vlist").innerHTML = `<p>No videos found. Put game videos (.mp4, .mov…) in <code>${esc(r.data_dir)}</code>, then reopen this dialog.</p>`;
+    return;
+  }
+  $("#vlist").innerHTML = "";
+  r.videos.forEach(v => {
+    const b = document.createElement("button");
+    b.className = "vrow"; if(v.error) b.disabled = true;
+    b.innerHTML = `<span class="nm">${esc(v.rel)}</span>` + (v.game ? `<span class="tag">${v.frames_in_project} frames as ${esc(v.game)}</span>` : "")
+      + `<span class="meta">${v.error ? "can't read" : `${hms(v.duration_s)} · ${v.width}×${v.height} · ${v.size_mb} MB`}</span>`;
+    b.onclick = () => { document.querySelectorAll(".vrow").forEach(x => x.classList.remove("sel")); b.classList.add("sel"); showAddForm(v); };
+    $("#vlist").appendChild(b);
+  });
+}
+function showAddForm(v){
+  chosen = v;
+  $("#addForm").innerHTML = `<h4>${esc(v.name)}</h4>
+    <div class="form">
+      <label>Game name</label><input type="text" id="gName" value="${esc(v.game || v.suggested_game)}" ${v.game ? "disabled" : ""}>
+      <span class="hint">Used to split train/test by game. Letters, digits, _ and - only.</span>
+      <label>Frames</label><input type="number" id="gN" value="200" min="1" max="5000">
+      <span class="hint">About 150–300 per game is plenty. Re-adding the same game only adds new frames.</span>
+      <label>From</label><input type="text" id="gStart" value="0:00:00" placeholder="H:MM:SS">
+      <label>To</label><input type="text" id="gEnd" value="${hms(v.duration_s)}" placeholder="H:MM:SS">
+      <span class="hint">Skip warmups and the empty rink. The whole video is ${hms(v.duration_s)}.</span>
+      <label>Pre-label with YOLO</label><span><input type="checkbox" id="gPre" checked> recommended: you fix boxes instead of drawing them</span>
+    </div>
+    <div class="row" style="margin-top:14px"><button class="primary" id="gGo">Add game</button><span id="gMsg" class="muted"></span></div>
+    <div class="bar" id="gBar" style="display:none"><div></div></div>`;
+  $("#gGo").onclick = addGame;
+}
+async function addGame(){
+  const body = {video: chosen.path, game: $("#gName").value.trim(), n: +$("#gN").value,
+                start: $("#gStart").value.trim(), end: $("#gEnd").value.trim(), prelabel: $("#gPre").checked};
+  $("#gGo").disabled = true; $("#gMsg").className = "muted"; $("#gMsg").textContent = "Starting…";
+  let job;
+  try{ job = await api("POST", "/api/games", body); }
+  catch(e){ $("#gGo").disabled = false; $("#gMsg").className = "err"; $("#gMsg").style.color = "var(--bad)"; $("#gMsg").textContent = e.message; return; }
+  $("#gBar").style.display = "";
+  while(true){
+    await new Promise(r => setTimeout(r, 500));
+    try{ job = await api("GET", `/api/jobs/${job.id}`); }catch(e){ $("#gMsg").textContent = e.message; break; }
+    const pct = job.total ? Math.round(100 * job.done / job.total) : 0;
+    $("#gBar").firstElementChild.style.width = pct + "%";
+    $("#gMsg").style.color = "";
+    $("#gMsg").textContent = job.state === "sampling" ? `Sampling frames… ${job.done}/${job.total}` : job.message;
+    if(job.state === "done" || job.state === "error") break;
+  }
+  $("#gGo").disabled = false;
+  if(job.state === "error"){ $("#gMsg").style.color = "var(--bad)"; return; }
+  $("#gBar").firstElementChild.style.width = "100%";
+  await reloadProject();
+  $("#gMsg").innerHTML = `${esc(job.message)} <button id="gStartLabel" class="primary">Start labeling</button>`;
+  $("#gStartLabel").onclick = () => { closeModal(); maybeHelp(); };
+}
+
+function openExport(){
+  const games = Object.keys(P.videos);
+  if(!games.length) return openGames();
+  const byGame = P.progress.by_game;
+  const rows = games.map(g => `<tr><td><b>${esc(g)}</b></td><td>${byGame[g] ? byGame[g].done : 0} / ${byGame[g] ? byGame[g].total : 0} done</td>
+      <td>${["train","val","test"].map(s => `<label><input type="radio" name="sp_${esc(g)}" value="${s}" ${s === "train" ? "checked" : ""}> ${s}</label>`).join(" ")}</td></tr>`).join("");
+  openModal(`<h2>Export training data</h2>
+    <p class="muted">Only frames marked <b>done</b> are exported. Hold out a whole game as <b>test</b> to get an honest score. Games left as train lend their last part to validation unless you pick a val game.</p>
+    <table class="splits"><tr><th>Game</th><th>Progress</th><th>Use for</th></tr>${rows}</table>
+    <div class="form" style="margin-top:12px">
+      <label>Validation share</label><input type="number" id="eFrac" value="0.15" min="0" max="0.9" step="0.05">
+      <span class="hint">Used when no game is set to val: the last part of each training game, in time order.</span>
+      <label>Save to</label><input type="text" id="eOut" value="datasets/hockey">
+      <span class="hint">Folder inside the repo. Re-exporting replaces it.</span>
+    </div>
+    <div class="row" style="margin-top:14px"><button class="primary" id="eGo">Export</button><span id="eMsg"></span></div>
+    <div id="eResult"></div>`);
+  $("#eGo").onclick = async () => {
+    const pick = s => games.filter(g => document.querySelector(`input[name="sp_${CSS.escape(g)}"]:checked`).value === s);
+    $("#eGo").disabled = true; $("#eMsg").textContent = "Exporting…"; $("#eMsg").style.color = "";
+    try{
+      await save();
+      const r = await api("POST", "/api/export", {out: $("#eOut").value.trim(), test_games: pick("test"), val_games: pick("val"), val_frac: +$("#eFrac").value});
+      $("#eMsg").textContent = "";
+      const sp = r.splits;
+      $("#eResult").innerHTML = `<h4>Exported to ${esc(r.out_rel)}</h4>
+        <p>train ${sp.train.frames} frames · val ${sp.val.frames} · test ${sp.test.frames} · ${r.boxes_with_identity} boxes with team/number</p>
+        ${r.warning ? `<p style="color:var(--bad)">⚠ ${esc(r.warning)}</p>` : ""}
+        <p class="muted">Fine-tune with:</p>
+        <pre class="cmd">python -c "from ultralytics import YOLO; YOLO('yolo26s.pt').train(data='${esc(r.out_rel)}/hockey.yaml', imgsz=1280, epochs=100)"</pre>`;
+    }catch(e){ $("#eMsg").style.color = "var(--bad)"; $("#eMsg").textContent = e.message; }
+    $("#eGo").disabled = false;
+  };
+}
+
+function openHelp(){
+  openModal(`<h2>How to label a frame</h2>
+    <ol class="steps">
+      <li><b>Click a box</b> on a player. Press <kbd>H</kbd> home, <kbd>A</kbd> away, or <kbd>N</kbd> for a referee.</li>
+      <li><b>Type the jersey number</b> and press <kbd>Enter</kbd>. Can't read it? Press <kbd>V</kbd> to watch a few seconds around the frame, or <kbd>U</kbd> for unknown.</li>
+      <li><b>Missing someone?</b> Drag on the image to draw a box. Goalie or referee? <kbd>Shift</kbd>+<kbd>2</kbd> / <kbd>Shift</kbd>+<kbd>3</kbd>.</li>
+      <li>Press <kbd>X</kbd> to <b>remove the boxes you didn't touch</b> (bench, fans).</li>
+      <li>Press <kbd>Enter</kbd> when <b>every person on the ice</b> has a box: the frame is saved as done and the next one opens.</li>
+    </ol>
+    <p class="muted">Everything saves automatically. Scroll to zoom, right-drag to pan, <kbd>Ctrl/⌘</kbd>+<kbd>Z</kbd> to undo. The full key list is in the side panel.</p>
+    <div class="row" style="margin-top:12px"><button class="primary" id="helpOk">Got it</button></div>`);
+  $("#helpOk").onclick = closeModal;
+  try{ localStorage.setItem("hvl-help-seen", "1"); }catch{}
+}
+function maybeHelp(){
+  let seen = false;
+  try{ seen = localStorage.getItem("hvl-help-seen") === "1"; }catch{}
+  if(!seen && !modalOpen()) openHelp();
+}
+$("#gamesBtn").onclick = openGames;
+$("#emptyAdd").onclick = openGames;
+$("#exportBtn").onclick = openExport;
+$("#helpBtn").onclick = openHelp;
+
+resize();
+load().catch(e => msg("Couldn't load project: " + e.message, "err"));
+</script>
+</body>
+</html>

@@ -1,0 +1,342 @@
+"""Local web server for the labeler. Standard library only; binds to localhost.
+
+Routes::
+
+    GET  /                       the labeling page (static/index.html)
+    GET  /api/project            classes, games, frames with boxes, progress
+    GET  /api/videos             videos found under the data folder, with suggested game names
+    POST /api/games              {"video", "game", "n", "start", "end", "prelabel"} -> {"job": id}
+    GET  /api/jobs/<id>          progress of an add-game job
+    POST /api/export             {"out", "test_games", "val_games", "val_frac"} -> export summary
+    GET  /img/<frame_id>.jpg     a sampled frame
+    GET  /video/<game>           the game video, with HTTP Range support so the page can seek
+    PUT  /api/frames/<frame_id>  {"boxes": [...], "status": "todo" | "done"} -> saved frame
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import re
+import threading
+import traceback
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Optional
+from urllib.parse import unquote
+
+from label.project import (
+    CLASSES, FRAMES_DIR, TEAMS, VISIBILITY, LabelError, load_project, parse_time, progress, save_project,
+    update_frame,
+)
+
+STATIC = Path(__file__).parent / "static"
+CHUNK = 1 << 20
+_ID = r"([A-Za-z0-9_\-]+)"
+
+
+def _default_detector_factory(width: int):
+    from detect.detector import Detector
+
+    imgsz = min(1920, max(320, (width + 31) // 32 * 32))
+    return Detector("yolo26n.pt", imgsz=imgsz, conf=0.25, classes="person")
+
+
+class Job:
+    def __init__(self, game: str) -> None:
+        self.id = uuid.uuid4().hex[:12]
+        self.game = game
+        self.state = "queued"  # queued | loading | sampling | done | error
+        self.done = 0
+        self.total = 0
+        self.message = ""
+        self.result: Optional[dict] = None
+
+    def public(self) -> dict[str, Any]:
+        return {"id": self.id, "game": self.game, "state": self.state, "done": self.done,
+                "total": self.total, "message": self.message, "result": self.result}
+
+
+class LabelApp:
+    def __init__(
+        self,
+        project_dir: str | Path,
+        *,
+        data_dir: str | Path = "data",
+        root: str | Path = ".",
+        detector_factory: Callable[[int], Any] = _default_detector_factory,
+    ) -> None:
+        self.dir = Path(project_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir = Path(data_dir).resolve()
+        self.root = Path(root).resolve()
+        self.lock = threading.Lock()
+        self.project = load_project(self.dir)
+        self.jobs: dict[str, Job] = {}
+        self.job_lock = threading.Lock()  # one add-game job at a time (it uses the GPU)
+        self.detector_factory = detector_factory
+        self._detectors: dict[int, Any] = {}
+        self._probe_cache: dict[tuple[str, float], dict] = {}
+
+    # ------------------------------------------------------------------ project
+    def public_project(self) -> dict[str, Any]:
+        p = self.project
+        videos = {g: {k: v for k, v in info.items() if k != "path"} for g, info in p["videos"].items()}
+        return {"classes": p["classes"], "teams": TEAMS, "visibility": VISIBILITY, "videos": videos,
+                "frames": p["frames"], "progress": progress(p), "project_dir": str(self.dir),
+                "busy": any(j.state in ("queued", "loading", "sampling") for j in self.jobs.values())}
+
+    def save_frame(self, frame_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            fr = update_frame(self.project, frame_id, body.get("boxes", []), body.get("status", "todo"))
+            save_project(self.dir, self.project)
+            return {"frame": fr, "progress": progress(self.project)}
+
+    # ------------------------------------------------------------------ videos
+    def videos(self) -> list[dict[str, Any]]:
+        from label.sample import list_videos, probe_video, suggest_game_name
+
+        by_path = {info["path"]: (g, info) for g, info in self.project["videos"].items()}
+        counts: dict[str, int] = {}
+        for fr in self.project["frames"]:
+            counts[fr["video"]] = counts.get(fr["video"], 0) + 1
+        out = []
+        for p in list_videos(self.data_dir):
+            key = (str(p), p.stat().st_mtime)
+            if key not in self._probe_cache:
+                try:
+                    self._probe_cache[key] = probe_video(p)
+                except Exception as e:  # unreadable file: show it, but disabled
+                    self._probe_cache[key] = {"error": str(e)}
+            game, _ = by_path.get(str(p), (None, None))
+            out.append({"path": str(p), "name": p.name, "rel": str(p.relative_to(self.data_dir)),
+                        "size_mb": round(p.stat().st_size / 1e6), **self._probe_cache[key],
+                        "suggested_game": game or suggest_game_name(p), "game": game,
+                        "frames_in_project": counts.get(game, 0) if game else 0})
+        return out
+
+    def _resolve_video(self, path: str) -> Path:
+        p = Path(path).resolve()
+        if p.parent != self.data_dir and self.data_dir not in p.parents:
+            raise LabelError("video must be inside the data folder")
+        if not p.is_file():
+            raise LabelError(f"video not found: {path}")
+        return p
+
+    # ------------------------------------------------------------------ add game
+    def start_add_game(self, body: dict[str, Any]) -> Job:
+        from label.sample import check_game_name
+
+        video = self._resolve_video(str(body.get("video", "")))
+        game = str(body.get("game", "")).strip()
+        check_game_name(game)
+        prev = self.project["videos"].get(game)
+        if prev and prev["path"] != str(video):
+            raise LabelError(f"game name {game!r} is already used for {Path(prev['path']).name}; pick another name")
+        try:
+            n = int(body.get("n", 200))
+            start_s = parse_time(str(body.get("start") or "0"))
+            end_s = parse_time(str(body["end"])) if body.get("end") else None
+        except ValueError as e:
+            raise LabelError(f"{e}: use seconds or H:MM:SS")
+        if not 1 <= n <= 5000:
+            raise LabelError("number of frames must be between 1 and 5000")
+        if any(j.state in ("queued", "loading", "sampling") for j in self.jobs.values()):
+            raise LabelError("another game is still being added; wait for it to finish")
+        job = Job(game)
+        self.jobs[job.id] = job
+        args = dict(video=video, game=game, n=n, start_s=start_s, end_s=end_s,
+                    prelabel=bool(body.get("prelabel", True)))
+        threading.Thread(target=self._run_add_game, args=(job, args), daemon=True).start()
+        return job
+
+    def _run_add_game(self, job: Job, a: dict[str, Any]) -> None:
+        from label.sample import merge_game, probe_video, sample_video
+
+        with self.job_lock:
+            try:
+                detect = None
+                if a["prelabel"]:
+                    job.state, job.message = "loading", "Loading the detector…"
+                    width = probe_video(a["video"])["width"]
+                    if width not in self._detectors:
+                        self._detectors[width] = self.detector_factory(width)
+                    detect = self._detectors[width]
+                job.state, job.message = "sampling", "Sampling frames…"
+
+                def prog(done: int, total: int) -> None:
+                    job.done, job.total = done, total
+
+                with self.lock:
+                    skip = {f["id"] for f in self.project["frames"]}
+                info, frames, counts = sample_video(
+                    a["video"], a["game"], self.dir / FRAMES_DIR, n=a["n"], start_s=a["start_s"],
+                    end_s=a["end_s"], detect=detect, skip_ids=skip, progress=prog)
+                with self.lock:
+                    merge_game(self.project, a["game"], info, frames)
+                    save_project(self.dir, self.project)
+                job.result = counts
+                job.state = "done"
+                job.message = (f"Added {counts['added']} frames"
+                               + (f" ({counts['skipped_duplicate']} near-identical skipped)" if counts["skipped_duplicate"] else "")
+                               + (f", {counts['skipped_existing']} were already here" if counts["skipped_existing"] else "") + ".")
+            except LabelError as e:
+                job.state, job.message = "error", str(e)
+            except Exception as e:  # surface anything unexpected in the page instead of a silent thread death
+                traceback.print_exc()
+                job.state, job.message = "error", f"{type(e).__name__}: {e}"
+
+    # ------------------------------------------------------------------ export
+    def export(self, body: dict[str, Any]) -> dict[str, Any]:
+        from label.export import check_dataset, export_dataset
+
+        out = (self.root / str(body.get("out") or "datasets/hockey")).resolve()
+        if out != self.root and self.root not in out.parents:
+            raise LabelError("export folder must be inside the repository")
+        if out in (self.root, self.dir.resolve(), self.data_dir):
+            raise LabelError("pick a dedicated export folder, e.g. datasets/hockey")
+        try:
+            val_frac = float(body.get("val_frac", 0.15))
+        except (TypeError, ValueError):
+            raise LabelError("val_frac must be a number")
+        with self.lock:
+            save_project(self.dir, self.project)
+            s = export_dataset(self.dir, out, test_games=body.get("test_games") or [],
+                               val_games=body.get("val_games") or [], val_frac=val_frac)
+        s["warning"] = check_dataset(s)
+        try:
+            s["out_rel"] = str(out.relative_to(self.root))
+        except ValueError:
+            s["out_rel"] = str(out)
+        return s
+
+
+def make_handler(app: LabelApp):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "hv-label"
+
+        def log_message(self, fmt, *args):  # keep the terminal quiet
+            pass
+
+        # -------------------------------------------------------------- helpers
+        def _json(self, obj: Any, status: int = 200) -> None:
+            data = json.dumps(obj).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _error(self, status: int, msg: str) -> None:
+            self._json({"error": msg}, status)
+
+        def _body(self) -> dict[str, Any]:
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(body, dict):
+                raise LabelError("request body must be a JSON object")
+            return body
+
+        def _file(self, path: Path, ctype: Optional[str] = None) -> None:
+            if not path.is_file():
+                return self._error(404, "not found")
+            size = path.stat().st_size
+            ctype = ctype or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            start, end = 0, size - 1
+            rng = self.headers.get("Range")
+            if rng:
+                m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+                bad = not m or (m.group(1) == "" and m.group(2) == "")
+                if not bad:
+                    if m.group(1) == "":  # suffix range: last N bytes
+                        start = max(0, size - int(m.group(2)))
+                    else:
+                        start = int(m.group(1))
+                        end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+                    bad = start > end or start >= size
+                if bad:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            try:
+                with path.open("rb") as f:
+                    f.seek(start)
+                    left = end - start + 1
+                    while left > 0:
+                        chunk = f.read(min(CHUNK, left))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the browser cancels range requests whenever it seeks
+
+        # -------------------------------------------------------------- routes
+        def do_GET(self):
+            path = unquote(self.path.split("?", 1)[0])
+            if path in ("/", "/index.html"):
+                return self._file(STATIC / "index.html", "text/html; charset=utf-8")
+            if path == "/api/project":
+                with app.lock:
+                    return self._json(app.public_project())
+            if path == "/api/videos":
+                with app.lock:
+                    return self._json({"data_dir": str(app.data_dir), "videos": app.videos()})
+            m = re.fullmatch(rf"/api/jobs/{_ID}", path)
+            if m:
+                job = app.jobs.get(m.group(1))
+                return self._json(job.public()) if job else self._error(404, "no such job")
+            m = re.fullmatch(rf"/img/{_ID}\.jpg", path)
+            if m:
+                return self._file(app.dir / FRAMES_DIR / f"{m.group(1)}.jpg", "image/jpeg")
+            m = re.fullmatch(rf"/video/{_ID}", path)
+            if m:
+                info = app.project["videos"].get(m.group(1))
+                if not info:
+                    return self._error(404, "unknown game")
+                return self._file(Path(info["path"]))
+            self._error(404, "not found")
+
+        def do_POST(self):
+            path = unquote(self.path.split("?", 1)[0])
+            try:
+                if path == "/api/games":
+                    return self._json(app.start_add_game(self._body()).public(), 202)
+                if path == "/api/export":
+                    return self._json(app.export(self._body()))
+            except (LabelError, json.JSONDecodeError) as e:
+                return self._error(400, str(e))
+            self._error(404, "not found")
+
+        def do_PUT(self):
+            m = re.fullmatch(rf"/api/frames/{_ID}", unquote(self.path))
+            if not m:
+                return self._error(404, "not found")
+            try:
+                return self._json(app.save_frame(m.group(1), self._body()))
+            except (LabelError, json.JSONDecodeError) as e:
+                return self._error(400, str(e))
+
+    return Handler
+
+
+def make_server(project_dir: str | Path, host: str = "127.0.0.1", port: int = 8765, **app_kwargs) -> ThreadingHTTPServer:
+    app = LabelApp(project_dir, **app_kwargs)
+    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    httpd.daemon_threads = True
+    httpd.app = app  # type: ignore[attr-defined]
+    return httpd
+
+
+__all__ = ["CLASSES", "LabelApp", "make_server"]
