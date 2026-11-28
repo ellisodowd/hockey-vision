@@ -252,3 +252,89 @@ def test_export_merges_projects(tmp_path):
     assert s["splits"]["test"]["frames"] == 5 and s["splits"]["train"]["frames"] + s["splits"]["val"]["frames"] == 5
     with pytest.raises(LabelError, match="in both"):
         export_dataset([tmp_path / "gameA", tmp_path / "gameA"], tmp_path / "ds")
+
+
+# ---------------------------------------------------------------- one-command flow (games/export from the page)
+def test_suggest_game_name():
+    from label.sample import suggest_game_name
+
+    assert suggest_game_name("data/livebarn_s536_pano_20261115_034000.mp4") == "livebarn_2026_11_14"  # UTC -> Pacific
+    assert suggest_game_name("cal utex (1).mp4") == "cal_utex_1"
+
+
+@pytest.fixture
+def empty_server(tmp_path):
+    from label.server import make_server
+
+    data = tmp_path / "data"
+    data.mkdir()
+    make_video(data / "gameA.mp4")
+    (data / "notes.txt").write_text("not a video")
+    httpd = make_server(tmp_path / "data" / "labeling", port=0, data_dir=data, root=tmp_path,
+                        detector_factory=lambda width: fake_detect)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}", tmp_path
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def _wait_job(url, job_id):
+    import time
+
+    for _ in range(200):
+        job = json.loads(_req(f"{url}/api/jobs/{job_id}")[2])
+        if job["state"] in ("done", "error"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError("job did not finish")
+
+
+def test_add_game_and_export_from_page(empty_server):
+    url, root = empty_server
+    pj = json.loads(_req(url + "/api/project")[2])
+    assert pj["frames"] == [] and pj["progress"]["total"] == 0  # starts with no project.json
+
+    vids = json.loads(_req(url + "/api/videos")[2])["videos"]
+    assert [v["name"] for v in vids] == ["gameA.mp4"] and vids[0]["duration_s"] == 10.0
+    v = vids[0]
+    body = {"video": v["path"], "game": v["suggested_game"], "n": 8, "start": "0:00:02", "end": "9", "prelabel": True}
+    st, _, raw = _req(url + "/api/games", "POST", body)
+    assert st == 202
+    job = _wait_job(url, json.loads(raw)["id"])
+    assert job["state"] == "done" and job["result"]["added"] == 8 and job["done"] == job["total"] == 8
+
+    pj = json.loads(_req(url + "/api/project")[2])
+    assert len(pj["frames"]) == 8 and min(f["frame"] for f in pj["frames"]) == 20
+    assert all(len(f["boxes"]) == 1 for f in pj["frames"])  # fake detector pre-labels
+    vids = json.loads(_req(url + "/api/videos")[2])["videos"]
+    assert vids[0]["game"] == "gameA" and vids[0]["frames_in_project"] == 8
+
+    # bad requests explain themselves
+    for bad, msg in [({**body, "video": str(root / "elsewhere.mp4")}, b"data folder"),
+                     ({**body, "game": "bad name!"}, b"game name"),
+                     ({**body, "start": "soon"}, b"H:MM:SS"),
+                     ({**body, "start": "1:00:00"}, b"past the end")]:
+        st, _, raw = _req(url + "/api/games", "POST", bad)
+        if st == 202:
+            raw = json.dumps(_wait_job(url, json.loads(raw)["id"])).encode()
+        assert msg in raw, (bad, raw)
+
+    for f in pj["frames"]:
+        _req(f"{url}/api/frames/{f['id']}", "PUT", {"boxes": [box()], "status": "done"})
+    st, _, raw = _req(url + "/api/export", "POST", {"out": "datasets/hockey", "val_frac": 0.25})
+    r = json.loads(raw)
+    assert st == 200 and r["splits"]["train"]["frames"] == 6 and r["splits"]["val"]["frames"] == 2 and r["warning"] is None
+    assert (root / "datasets" / "hockey" / "hockey.yaml").exists() and r["out_rel"] == "datasets/hockey"
+    for out in ("../outside", ".", "data"):
+        assert _req(url + "/api/export", "POST", {"out": out})[0] == 400
+
+
+def test_hv_label_without_args_serves(monkeypatch):
+    from typer.testing import CliRunner
+
+    import label.cli as cli
+
+    called = {}
+    monkeypatch.setattr(cli, "serve", lambda **kw: called.update(kw))
+    res = CliRunner().invoke(cli.app, [])
+    assert res.exit_code == 0 and called["project"] == cli.DEFAULT_PROJECT and called["data"] == cli.DEFAULT_DATA

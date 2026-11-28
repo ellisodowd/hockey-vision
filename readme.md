@@ -9,9 +9,8 @@ We use computer vision on Cal Ice Hockey game footage to detect and track player
 ## Setup
 
 ```
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-pip install -e .          # installs the hv-* commands below
+./setup.sh --no-open      # creates .venv and installs everything (re-run any time; it's quick after the first)
+source .venv/bin/activate # puts the hv-* commands below on your PATH
 ```
 
 Put game clips in `data/` (git-ignored), then open `notebooks/01_explore.ipynb` with the `hockey-vision` kernel.
@@ -42,23 +41,30 @@ hv-eval --gt data/tracking/test --pred out/track/bytetrack --out out/eval/bytetr
 
 ## Labeling data for fine-tuning (`hv-label`)
 
-`hv-label` builds the training data for fine-tuning the detector and the jersey-number reader. Everything runs locally: the labeling page is served on `127.0.0.1` and saves to the project folder as you go.
+`hv-label` builds the training data for fine-tuning the detector and the jersey-number reader. To start labeling:
 
 ```
-# 1. Sample 200 frames spread evenly over a game (skip warmup with --start/--end, as seconds or H:MM:SS).
-#    Each frame is pre-labeled with YOLO "person" boxes, so you mostly fix boxes instead of drawing them.
-hv-label add --project data/labeling --video data/ucsd_1106.mp4 --game ucsd_1106 --n 200 --start 0:15:00 --end 2:45:00
+./setup.sh
+```
 
-# 2. Label in the browser (opens http://127.0.0.1:8765)
-hv-label serve --project data/labeling
-hv-label status --project data/labeling
+The first run creates `.venv`, installs everything, and opens the labeler in your browser. After that, `./setup.sh` (or `hv-label` inside the venv) just opens it. Everything else happens in the page:
 
-# 3. Export a YOLO dataset, holding out whole games
-hv-label export --project data/labeling --out datasets/hockey --test-game ucla_1114
+1. **＋ Games**: pick a video from `data/`, choose how many frames and which time range (skip warmups), and click **Add game**. Frames are spread evenly over that range and pre-labeled with YOLO "person" boxes.
+2. **Label** each frame (the **?** button shows how, and it opens automatically the first time).
+3. **Export**: choose which games are train, val, or test, and click **Export**. It writes a YOLO dataset to `datasets/hockey/` and shows the command to fine-tune on it.
 
-# 4. Fine-tune
+The project (sampled frames + labels) lives in `data/labeling/`, which git ignores. Labels save as you go, so you can close the page and come back.
+
+<details><summary>Command-line equivalents (for scripting)</summary>
+
+```
+hv-label add    --video data/ucsd_1106.mp4 --game ucsd_1106 --n 200 --start 0:15:00 --end 2:45:00
+hv-label serve  [--project data/labeling] [--data data] [--port 8765]
+hv-label status
+hv-label export --out datasets/hockey --test-game ucla_1114
 python -c "from ultralytics import YOLO; YOLO('yolo26s.pt').train(data='datasets/hockey/hockey.yaml', imgsz=1280, epochs=100)"
 ```
+</details>
 
 **On the labeling page**, for every box:
 - Set the **class** (player, goalie, referee), the **team** (home, away, none), and the **jersey number**, or **Unknown** if it isn't readable.
@@ -70,7 +76,7 @@ The keyboard shortcuts are listed in the page's side panel.
 
 **Rules:** box *every* person on the ice, including tiny or half-hidden ones (draw where the full body would be). Don't box the bench, fans, or off-ice staff. Boxes go from helmet to skates, without the stick. Players climbing over the boards during a line change count as on the ice once their skates touch it.
 
-**Splitting work:** give each labeler their own project folder (e.g. one game each), then merge on export with `--project a --project b ...`. A frame may only appear in one project.
+**Splitting work:** each labeler labels different games on their own machine, then one person collects the `data/labeling` folders and merges them with `hv-label export --project a --project b ...`. A frame may only appear in one project.
 
 **Output** (`datasets/hockey/`): `images/` and `labels/` in YOLO format (`class x_center y_center w h`, normalized to 0–1; frames with nobody on the ice get an empty label file), `hockey.yaml`, and `identities.csv` with the team and number of every box for OCR training and evaluation. The split is by game: `--test-game` and `--val-game` hold out whole games. Without `--val-game`, the last 15% (`--val-frac`) of each training game's frames, in time order, become validation.
 

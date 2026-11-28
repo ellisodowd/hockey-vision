@@ -144,3 +144,18 @@ def progress(project: dict[str, Any]) -> dict[str, Any]:
         g["done"] += fr["status"] == "done"
     done = sum(g["done"] for g in by_game.values())
     return {"done": done, "total": len(project["frames"]), "by_game": by_game}
+
+
+def parse_time(s: str) -> float:
+    """'90', '1:30', '1:30:00', '1:30:00.5' -> seconds."""
+    parts = s.strip().split(":")
+    if not 1 <= len(parts) <= 3:
+        raise ValueError(f"bad time {s!r}")
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError:
+        raise ValueError(f"bad time {s!r}")
+    secs = 0.0
+    for v in nums:
+        secs = secs * 60 + v
+    return secs

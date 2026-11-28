@@ -40,6 +40,25 @@ kbd{background:#262a31;border:1px solid var(--line);border-radius:4px;padding:0 
 .keys{font-size:12.5px;color:var(--muted);line-height:1.9}
 .rules{font-size:12.5px;color:var(--muted);padding-left:18px;margin:4px 0}
 .muted{color:var(--muted)}
+.modal{position:fixed;inset:0;background:#000a;display:none;align-items:flex-start;justify-content:center;padding:40px 16px;z-index:10;overflow-y:auto}
+.modal.open{display:flex}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 22px;width:min(760px,100%);position:relative}
+.card h2{margin:0 0 4px;font-size:18px}.card h4{margin:16px 0 6px;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.card .x{position:absolute;top:12px;right:12px}
+.vlist{display:flex;flex-direction:column;gap:6px;max-height:300px;overflow-y:auto}
+.vrow{display:flex;gap:10px;align-items:center;padding:8px 10px;border:1px solid var(--line);border-radius:8px;cursor:pointer;text-align:left;background:#22262d;width:100%}
+.vrow.sel{border-color:var(--accent);background:#22324a}.vrow[disabled]{opacity:.5;cursor:default}
+.vrow .nm{font-weight:600;flex:1;overflow-wrap:anywhere}.vrow .meta{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.tag{font-size:11.5px;padding:1px 7px;border-radius:9px;background:#183526;color:var(--ok);white-space:nowrap}
+.form{display:grid;grid-template-columns:150px 1fr;gap:8px 12px;align-items:center;margin-top:6px}
+.form .hint{grid-column:2;color:var(--muted);font-size:12.5px;margin-top:-4px}
+.form input[type=text],.form input[type=number]{width:100%}
+.bar{height:8px;background:#262a31;border-radius:5px;overflow:hidden;margin-top:8px}.bar>div{height:100%;background:var(--accent);width:0;transition:width .2s}
+table.splits{width:100%;border-collapse:collapse;margin-top:4px}table.splits td,table.splits th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
+pre.cmd{white-space:pre-wrap;background:#111316;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12.5px}
+.steps{padding-left:20px;line-height:1.9}.steps kbd{font-size:13px}
+.empty{position:absolute;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:var(--muted);text-align:center;padding:20px}
+.empty.show{display:flex}.empty b{color:var(--fg);font-size:18px}
 @media (max-width:900px){#app{grid-template-columns:1fr;grid-template-rows:auto 60vh auto}aside{border-left:0;border-top:1px solid var(--line)}}
 </style>
 </head>
@@ -47,6 +66,7 @@ kbd{background:#262a31;border:1px solid var(--line);border-radius:4px;padding:0 
 <div id="app">
 <header>
   <b>Hockey labeler</b>
+  <button id="gamesBtn" title="Add game videos to label">＋ Games</button>
   <span id="progress" class="muted"></span>
   <button id="prev" title="Previous frame (←)">◀</button>
   <select id="frameSel"></select>
@@ -59,16 +79,19 @@ kbd{background:#262a31;border:1px solid var(--line);border-radius:4px;padding:0 
   <button id="play" title="Play the clip around this frame (V)">▶ Clip</button>
   <button id="fit" title="Fit image (F)">Fit</button>
   <button id="done" class="primary" title="Mark done and go to next (Enter)">Done ✓</button>
+  <button id="exportBtn" title="Export a training dataset">Export</button>
+  <button id="helpBtn" title="How to label">?</button>
 </header>
 
 <div id="stage">
   <canvas id="cv"></canvas>
+  <div id="empty" class="empty"><b>No frames to label yet</b>Add a game video to get started.<button class="primary" id="emptyAdd">＋ Add a game</button></div>
   <div id="clip">
     <video id="vid" controls muted playsinline preload="auto"></video>
     <div class="bar">
       <span id="clipInfo" class="muted"></span>
-      <button id="clipFrame">Show labeled frame</button>
-      <button id="clipClose">Close (Esc)</button>
+      <button id="clipFrame" title="Pause the video at the moment of the labeled frame">Pause at frame</button>
+      <button id="clipClose" class="primary">Back to boxes (Esc / V)</button>
     </div>
   </div>
 </div>
@@ -109,11 +132,13 @@ kbd{background:#262a31;border:1px solid var(--line);border-radius:4px;padding:0 
     <kbd>Tab</kbd> next box · <kbd>⇧1</kbd><kbd>⇧2</kbd><kbd>⇧3</kbd> class<br>
     <kbd>H</kbd> home · <kbd>A</kbd> away · <kbd>N</kbd> no team<br>
     <kbd>0-9</kbd> type number · <kbd>U</kbd> unknown · <kbd>Del</kbd> delete<br>
-    <kbd>V</kbd> play clip · <kbd>←</kbd><kbd>→</kbd> frames · <kbd>Enter</kbd> done + next<br>
+    <kbd>V</kbd> play / close clip · <kbd>←</kbd><kbd>→</kbd> frames · <kbd>Enter</kbd> done + next<br>
     <kbd>X</kbd> remove untouched pre-labels · <kbd>Ctrl/⌘ Z</kbd> undo
   </div>
 </aside>
 </div>
+
+<div id="modal" class="modal"><div class="card"><button class="x" id="modalX">✕</button><div id="modalBody"></div></div></div>
 
 <script>
 "use strict";
@@ -147,8 +172,22 @@ async function load(){
   P = await api("GET", "/api/project");
   buildButtons();
   applyFilter();
+  refreshHeader(); refreshPanel();
+  if(!P.frames.length){ showEmpty(true); openGames(); return; }
   const firstTodo = P.frames.findIndex(f => f.status !== "done");
   await openFrame(firstTodo >= 0 ? firstTodo : 0);
+  maybeHelp();
+}
+function showEmpty(on){ $("#empty").classList.toggle("show", on); }
+async function reloadProject(){
+  const keep = frame() ? frame().id : null;
+  P = await api("GET", "/api/project");
+  applyFilter(); refreshHeader();
+  if(!P.frames.length) return;
+  showEmpty(false);
+  const i = keep ? P.frames.findIndex(f => f.id === keep) : -1;
+  if(i >= 0){ cur = i; $("#frameSel").value = i; }
+  else { cur = -1; const t = P.frames.findIndex(f => f.status !== "done"); await openFrame(t >= 0 ? t : 0); }
 }
 
 function frame(){ return P.frames[cur]; }
@@ -493,6 +532,7 @@ function cycle(d){
 }
 
 window.addEventListener("keydown", e => {
+  if(modalOpen()){ if(e.key === "Escape") closeModal(); return; }
   if(e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
   const k = e.key;
   if(k === " "){ spaceDown = true; e.preventDefault(); return; }
@@ -503,7 +543,7 @@ window.addEventListener("keydown", e => {
   if(k === "ArrowLeft"){ e.preventDefault(); step(-1); return; }
   if(k === "Enter"){ e.preventDefault(); markDone(); return; }
   if(k === "Tab"){ e.preventDefault(); cycle(e.shiftKey ? -1 : 1); return; }
-  if(k === "v" || k === "V"){ playClip(); return; }
+  if(k === "v" || k === "V"){ if($("#clip").style.display === "flex") closeClip(); else playClip(); return; }
   if(k === "f" || k === "F"){ fit(); return; }
   if(k === "x" || k === "X"){ purge(); return; }
   if(sel < 0) return;
@@ -522,13 +562,144 @@ window.addEventListener("keydown", e => {
 });
 window.addEventListener("keydown", e => {
   // Shift+1/2/3 -> class (layout-independent via e.code)
-  if(e.target.tagName === "INPUT" || sel < 0 || !e.shiftKey) return;
+  if(modalOpen() || e.target.tagName === "INPUT" || sel < 0 || !e.shiftKey) return;
   const m = /^Digit([1-9])$/.exec(e.code);
   if(m && P.classes[+m[1] - 1]){ e.preventDefault(); setField("cls", P.classes[+m[1] - 1]); }
 }, true);
 window.addEventListener("keyup", e => { if(e.key === " ") spaceDown = false; });
 window.addEventListener("resize", () => { resize(); });
 window.addEventListener("pagehide", () => { if(cur >= 0 && saveTimer) save(); });
+
+// ------------------------------------------------------------------ dialogs
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const modalOpen = () => $("#modal").classList.contains("open");
+function openModal(html){ $("#modalBody").innerHTML = html; $("#modal").classList.add("open"); }
+function closeModal(){ $("#modal").classList.remove("open"); if(P && !P.frames.length) showEmpty(true); }
+$("#modalX").onclick = closeModal;
+$("#modal").addEventListener("mousedown", e => { if(e.target.id === "modal") closeModal(); });
+const hms = s => { s = Math.max(0, Math.round(s)); return `${Math.floor(s/3600)}:${String(Math.floor(s%3600/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`; };
+
+let chosen = null;
+async function openGames(){
+  openModal(`<h2>Add a game</h2><p class="muted">Pick a video from <code id="dataDir">data/</code>. Frames are spread evenly over the time range you choose and pre-labeled by YOLO.</p>
+    <div id="vlist" class="vlist"><span class="muted">Looking for videos…</span></div><div id="addForm"></div>`);
+  let r;
+  try{ r = await api("GET", "/api/videos"); }catch(e){ $("#vlist").textContent = e.message; return; }
+  $("#dataDir").textContent = r.data_dir;
+  if(!r.videos.length){
+    $("#vlist").innerHTML = `<p>No videos found. Put game videos (.mp4, .mov…) in <code>${esc(r.data_dir)}</code>, then reopen this dialog.</p>`;
+    return;
+  }
+  $("#vlist").innerHTML = "";
+  r.videos.forEach(v => {
+    const b = document.createElement("button");
+    b.className = "vrow"; if(v.error) b.disabled = true;
+    b.innerHTML = `<span class="nm">${esc(v.rel)}</span>` + (v.game ? `<span class="tag">${v.frames_in_project} frames as ${esc(v.game)}</span>` : "")
+      + `<span class="meta">${v.error ? "can't read" : `${hms(v.duration_s)} · ${v.width}×${v.height} · ${v.size_mb} MB`}</span>`;
+    b.onclick = () => { document.querySelectorAll(".vrow").forEach(x => x.classList.remove("sel")); b.classList.add("sel"); showAddForm(v); };
+    $("#vlist").appendChild(b);
+  });
+}
+function showAddForm(v){
+  chosen = v;
+  $("#addForm").innerHTML = `<h4>${esc(v.name)}</h4>
+    <div class="form">
+      <label>Game name</label><input type="text" id="gName" value="${esc(v.game || v.suggested_game)}" ${v.game ? "disabled" : ""}>
+      <span class="hint">Used to split train/test by game. Letters, digits, _ and - only.</span>
+      <label>Frames</label><input type="number" id="gN" value="200" min="1" max="5000">
+      <span class="hint">About 150–300 per game is plenty. Re-adding the same game only adds new frames.</span>
+      <label>From</label><input type="text" id="gStart" value="0:00:00" placeholder="H:MM:SS">
+      <label>To</label><input type="text" id="gEnd" value="${hms(v.duration_s)}" placeholder="H:MM:SS">
+      <span class="hint">Skip warmups and the empty rink. The whole video is ${hms(v.duration_s)}.</span>
+      <label>Pre-label with YOLO</label><span><input type="checkbox" id="gPre" checked> recommended: you fix boxes instead of drawing them</span>
+    </div>
+    <div class="row" style="margin-top:14px"><button class="primary" id="gGo">Add game</button><span id="gMsg" class="muted"></span></div>
+    <div class="bar" id="gBar" style="display:none"><div></div></div>`;
+  $("#gGo").onclick = addGame;
+}
+async function addGame(){
+  const body = {video: chosen.path, game: $("#gName").value.trim(), n: +$("#gN").value,
+                start: $("#gStart").value.trim(), end: $("#gEnd").value.trim(), prelabel: $("#gPre").checked};
+  $("#gGo").disabled = true; $("#gMsg").className = "muted"; $("#gMsg").textContent = "Starting…";
+  let job;
+  try{ job = await api("POST", "/api/games", body); }
+  catch(e){ $("#gGo").disabled = false; $("#gMsg").className = "err"; $("#gMsg").style.color = "var(--bad)"; $("#gMsg").textContent = e.message; return; }
+  $("#gBar").style.display = "";
+  while(true){
+    await new Promise(r => setTimeout(r, 500));
+    try{ job = await api("GET", `/api/jobs/${job.id}`); }catch(e){ $("#gMsg").textContent = e.message; break; }
+    const pct = job.total ? Math.round(100 * job.done / job.total) : 0;
+    $("#gBar").firstElementChild.style.width = pct + "%";
+    $("#gMsg").style.color = "";
+    $("#gMsg").textContent = job.state === "sampling" ? `Sampling frames… ${job.done}/${job.total}` : job.message;
+    if(job.state === "done" || job.state === "error") break;
+  }
+  $("#gGo").disabled = false;
+  if(job.state === "error"){ $("#gMsg").style.color = "var(--bad)"; return; }
+  $("#gBar").firstElementChild.style.width = "100%";
+  await reloadProject();
+  $("#gMsg").innerHTML = `${esc(job.message)} <button id="gStartLabel" class="primary">Start labeling</button>`;
+  $("#gStartLabel").onclick = () => { closeModal(); maybeHelp(); };
+}
+
+function openExport(){
+  const games = Object.keys(P.videos);
+  if(!games.length) return openGames();
+  const byGame = P.progress.by_game;
+  const rows = games.map(g => `<tr><td><b>${esc(g)}</b></td><td>${byGame[g] ? byGame[g].done : 0} / ${byGame[g] ? byGame[g].total : 0} done</td>
+      <td>${["train","val","test"].map(s => `<label><input type="radio" name="sp_${esc(g)}" value="${s}" ${s === "train" ? "checked" : ""}> ${s}</label>`).join(" ")}</td></tr>`).join("");
+  openModal(`<h2>Export training data</h2>
+    <p class="muted">Only frames marked <b>done</b> are exported. Hold out a whole game as <b>test</b> to get an honest score. Games left as train lend their last part to validation unless you pick a val game.</p>
+    <table class="splits"><tr><th>Game</th><th>Progress</th><th>Use for</th></tr>${rows}</table>
+    <div class="form" style="margin-top:12px">
+      <label>Validation share</label><input type="number" id="eFrac" value="0.15" min="0" max="0.9" step="0.05">
+      <span class="hint">Used when no game is set to val: the last part of each training game, in time order.</span>
+      <label>Save to</label><input type="text" id="eOut" value="datasets/hockey">
+      <span class="hint">Folder inside the repo. Re-exporting replaces it.</span>
+    </div>
+    <div class="row" style="margin-top:14px"><button class="primary" id="eGo">Export</button><span id="eMsg"></span></div>
+    <div id="eResult"></div>`);
+  $("#eGo").onclick = async () => {
+    const pick = s => games.filter(g => document.querySelector(`input[name="sp_${CSS.escape(g)}"]:checked`).value === s);
+    $("#eGo").disabled = true; $("#eMsg").textContent = "Exporting…"; $("#eMsg").style.color = "";
+    try{
+      await save();
+      const r = await api("POST", "/api/export", {out: $("#eOut").value.trim(), test_games: pick("test"), val_games: pick("val"), val_frac: +$("#eFrac").value});
+      $("#eMsg").textContent = "";
+      const sp = r.splits;
+      $("#eResult").innerHTML = `<h4>Exported to ${esc(r.out_rel)}</h4>
+        <p>train ${sp.train.frames} frames · val ${sp.val.frames} · test ${sp.test.frames} · ${r.boxes_with_identity} boxes with team/number</p>
+        ${r.warning ? `<p style="color:var(--bad)">⚠ ${esc(r.warning)}</p>` : ""}
+        <p class="muted">Fine-tune with:</p>
+        <pre class="cmd">python -c "from ultralytics import YOLO; YOLO('yolo26s.pt').train(data='${esc(r.out_rel)}/hockey.yaml', imgsz=1280, epochs=100)"</pre>`;
+    }catch(e){ $("#eMsg").style.color = "var(--bad)"; $("#eMsg").textContent = e.message; }
+    $("#eGo").disabled = false;
+  };
+}
+
+function openHelp(){
+  openModal(`<h2>How to label a frame</h2>
+    <ol class="steps">
+      <li><b>Click a box</b> on a player. Press <kbd>H</kbd> home, <kbd>A</kbd> away, or <kbd>N</kbd> for a referee.</li>
+      <li><b>Type the jersey number</b> and press <kbd>Enter</kbd>. Can't read it? Press <kbd>V</kbd> to watch a few seconds around the frame, or <kbd>U</kbd> for unknown.</li>
+      <li><b>Missing someone?</b> Drag on the image to draw a box. Goalie or referee? <kbd>Shift</kbd>+<kbd>2</kbd> / <kbd>Shift</kbd>+<kbd>3</kbd>.</li>
+      <li>Press <kbd>X</kbd> to <b>remove the boxes you didn't touch</b> (bench, fans).</li>
+      <li>Press <kbd>Enter</kbd> when <b>every person on the ice</b> has a box: the frame is saved as done and the next one opens.</li>
+    </ol>
+    <p class="muted">Everything saves automatically. Scroll to zoom, right-drag to pan, <kbd>Ctrl/⌘</kbd>+<kbd>Z</kbd> to undo. The full key list is in the side panel.</p>
+    <div class="row" style="margin-top:12px"><button class="primary" id="helpOk">Got it</button></div>`);
+  $("#helpOk").onclick = closeModal;
+  try{ localStorage.setItem("hvl-help-seen", "1"); }catch{}
+}
+function maybeHelp(){
+  let seen = false;
+  try{ seen = localStorage.getItem("hvl-help-seen") === "1"; }catch{}
+  if(!seen && !modalOpen()) openHelp();
+}
+$("#gamesBtn").onclick = openGames;
+$("#emptyAdd").onclick = openGames;
+$("#exportBtn").onclick = openExport;
+$("#helpBtn").onclick = openHelp;
 
 resize();
 load().catch(e => msg("Couldn't load project: " + e.message, "err"));

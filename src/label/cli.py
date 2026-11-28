@@ -1,5 +1,8 @@
 """`hv-label`: sample frames from game videos, label them in the browser, export a YOLO dataset.
 
+Just run `hv-label`: it opens the labeler in your browser, where you can add games from data/,
+label, and export. The subcommands below do the same things from the command line.
+
     hv-label add    --project data/labeling --video data/game.mp4 --game ucsd_1106 --n 200
     hv-label serve  --project data/labeling            # open http://127.0.0.1:8765
     hv-label status --project data/labeling
@@ -13,9 +16,19 @@ from typing import Optional
 
 import typer
 
-from label.project import LabelError, load_project, progress
+from label.project import LabelError, load_project, parse_time, progress  # noqa: F401 (parse_time re-exported)
 
-app = typer.Typer(add_completion=False, no_args_is_help=True, help=__doc__)
+app = typer.Typer(add_completion=False, help=__doc__)
+
+DEFAULT_PROJECT = Path("data/labeling")
+DEFAULT_DATA = Path("data")
+
+
+@app.callback(invoke_without_command=True)
+def main(ctx: typer.Context) -> None:
+    """With no command: open the labeler (same as `hv-label serve`)."""
+    if ctx.invoked_subcommand is None:
+        serve(project=DEFAULT_PROJECT, data=DEFAULT_DATA, port=8765, open_browser=True)
 
 
 def _fail(msg: str) -> None:
@@ -25,7 +38,7 @@ def _fail(msg: str) -> None:
 
 @app.command()
 def add(
-    project: Path = typer.Option(..., "--project", help="Project folder (created if missing)."),
+    project: Path = typer.Option(DEFAULT_PROJECT, "--project", help="Project folder (created if missing)."),
     video: Path = typer.Option(..., "--video", help="Game video (LiveBarn or broadcast)."),
     game: str = typer.Option(..., "--game", help="Short game name, e.g. ucsd_1106. Used for the train/test split."),
     n: int = typer.Option(200, "--n", help="Number of frames to spread evenly over the video."),
@@ -57,17 +70,25 @@ def add(
 
 @app.command()
 def serve(
-    project: Path = typer.Option(..., "--project"),
-    port: int = typer.Option(8765, "--port"),
+    project: Path = typer.Option(DEFAULT_PROJECT, "--project", help="Project folder (created if missing)."),
+    data: Path = typer.Option(DEFAULT_DATA, "--data", help="Folder the page lists game videos from."),
+    port: int = typer.Option(8765, "--port", help="Port; the next free one is used if it's taken."),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="Open the labeler in a browser."),
 ) -> None:
     """Run the labeling page on http://127.0.0.1:<port>. Saves to project.json as you go."""
     from label.server import make_server
 
-    try:
-        httpd = make_server(project, port=port)
-    except LabelError as e:
-        _fail(str(e))
+    httpd = None
+    for p in range(port, port + 20):
+        try:
+            httpd = make_server(project, port=p, data_dir=data)
+            break
+        except OSError:
+            continue
+        except LabelError as e:
+            _fail(str(e))
+    if httpd is None:
+        _fail(f"ports {port}-{port + 19} are all in use")
     url = f"http://127.0.0.1:{httpd.server_address[1]}"
     typer.echo(f"labeling {project} at {url}  (Ctrl+C to stop)")
     if open_browser:
@@ -81,7 +102,7 @@ def serve(
 
 
 @app.command()
-def status(project: Path = typer.Option(..., "--project")) -> None:
+def status(project: Path = typer.Option(DEFAULT_PROJECT, "--project")) -> None:
     """Show labeling progress per game."""
     p = progress(load_project(project))
     typer.echo(f"{p['done']}/{p['total']} frames done")
@@ -91,8 +112,8 @@ def status(project: Path = typer.Option(..., "--project")) -> None:
 
 @app.command()
 def export(
-    project: list[Path] = typer.Option(..., "--project", help="Project folder; repeat to merge several labelers' projects."),
-    out: Path = typer.Option(..., "--out", help="Dataset folder, e.g. datasets/hockey."),
+    project: list[Path] = typer.Option([DEFAULT_PROJECT], "--project", help="Project folder; repeat to merge several labelers' projects."),
+    out: Path = typer.Option(Path("datasets/hockey"), "--out", help="Dataset folder."),
     test_game: list[str] = typer.Option([], "--test-game", help="Game(s) held out for testing (repeatable)."),
     val_game: list[str] = typer.Option([], "--val-game", help="Game(s) used for validation (repeatable)."),
     val_frac: float = typer.Option(0.15, "--val-frac", help="Without --val-game: last fraction of each training game's frames used for validation."),
@@ -112,21 +133,6 @@ def export(
     warning = check_dataset(s)
     if warning:
         typer.echo(f"warning: {warning}", err=True)
-
-
-def parse_time(s: str) -> float:
-    """'90', '1:30', '1:30:00', '1:30:00.5' -> seconds."""
-    parts = s.strip().split(":")
-    if not 1 <= len(parts) <= 3:
-        raise ValueError(f"bad time {s!r}")
-    try:
-        nums = [float(p) for p in parts]
-    except ValueError:
-        raise ValueError(f"bad time {s!r}")
-    secs = 0.0
-    for v in nums:
-        secs = secs * 60 + v
-    return secs
 
 
 if __name__ == "__main__":
