@@ -24,7 +24,7 @@ FRAMES_DIR = "frames"
 CLASSES = ["player", "goalie", "referee"]  # YOLO class ids are indices into this list
 TEAMS = ["home", "away", "none"]           # "none" = referee / not on a team
 VISIBILITY = ["full", "partial", "guess"]
-STATUSES = ["todo", "done"]
+STATUSES = ["todo", "done", "removed"]  # removed = left out of progress, AI labeling and export
 UNKNOWN = "unknown"
 SOURCES = ("yolo", "ai", "human")  # who last set the box: YOLO pre-label, an AI agent, or a person
 
@@ -164,11 +164,15 @@ def update_frame(project: dict[str, Any], frame_id: str, boxes: list[dict], stat
 def progress(project: dict[str, Any]) -> dict[str, Any]:
     by_game: dict[str, dict[str, int]] = {}
     for fr in project["frames"]:
-        g = by_game.setdefault(fr["video"], {"done": 0, "total": 0})
+        g = by_game.setdefault(fr["video"], {"done": 0, "total": 0, "removed": 0})
+        if fr["status"] == "removed":
+            g["removed"] += 1
+            continue
         g["total"] += 1
         g["done"] += fr["status"] == "done"
-    done = sum(g["done"] for g in by_game.values())
-    return {"done": done, "total": len(project["frames"]), "by_game": by_game}
+    return {"done": sum(g["done"] for g in by_game.values()),
+            "total": sum(g["total"] for g in by_game.values()),
+            "removed": sum(g["removed"] for g in by_game.values()), "by_game": by_game}
 
 
 def parse_time(s: str) -> float:

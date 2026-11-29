@@ -104,7 +104,7 @@ class AgentAPI:
     # ------------------------------------------------------------------ reading
     def list_frames(self, *, game: Optional[str] = None, limit: int = 20, include_labeled: bool = False) -> dict[str, Any]:
         with self.app.lock:
-            frames = [f for f in self.app.project["frames"] if f["status"] != "done"
+            frames = [f for f in self.app.project["frames"] if f["status"] == "todo"
                       and (not game or f["video"] == game) and (include_labeled or "autolabel" not in f)]
             return {
                 "remaining": len(frames),
@@ -200,6 +200,8 @@ class AgentAPI:
             fr = find_frame(self.app.project, frame_id)
             if fr["status"] == "done":
                 raise LabelError("this frame is already marked done by a person; skip it")
+            if fr["status"] == "removed":
+                raise LabelError("a person removed this frame from the dataset; skip it")
             version = body.get("frame_version")
             if version and version != _fingerprint(fr):
                 raise LabelError("the frame changed since you viewed it (box numbers may differ); call view_frame again")
@@ -252,7 +254,7 @@ class AgentAPI:
                                "notes": notes, **{k: v for k, v in report.items() if k in ("labeled", "removed", "added")}}
             save_project(self.app.dir, self.app.project)
             self.app.rev += 1
-            remaining = sum(1 for f in self.app.project["frames"] if f["status"] != "done" and "autolabel" not in f)
+            remaining = sum(1 for f in self.app.project["frames"] if f["status"] == "todo" and "autolabel" not in f)
         report["unlabeled_box_ids"] = [] if remove_unlisted else unlisted
         report["boxes_now"] = len(out)
         report["frames_remaining"] = remaining
