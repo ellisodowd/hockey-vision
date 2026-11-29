@@ -67,12 +67,26 @@ python -c "from ultralytics import YOLO; YOLO('yolo26s.pt').train(data='datasets
 </details>
 
 **On the labeling page**, for every box:
-- Set the **class** (player, goalie, referee), the **team** (home, away, none), and the **jersey number**, or **Unknown** if it isn't readable.
+- Set the **class** (player, goalie, referee), the **team** (home, away, none), and the **jersey number**. Leave the number blank if it isn't readable: it's saved as `unknown`.
 - **▶ Clip** (or <kbd>V</kbd>) plays a few seconds around the frame so you can catch a number as the player turns. Labels always stay on the sampled frame.
 - Box everyone on the ice, then **Remove untouched pre-labels** (<kbd>X</kbd>) clears the bench and fan boxes you didn't edit.
-- **Done** (<kbd>Enter</kbd>) only succeeds once every box has a team and a number or Unknown.
+- **Done** (<kbd>Enter</kbd>) only succeeds once every box has a team. Boxes without a number are saved as `unknown`.
 
 The keyboard shortcuts are listed in the page's side panel.
+
+### Letting an AI agent label (Gemini in Antigravity, via MCP)
+
+An AI agent can do the first pass through the same labeler: no API key, it uses whatever model your agent runs. It sees each frame with the detector's boxes numbered, zooms in on players to read jersey numbers, and submits labels by box number (or removes bench and fan boxes). Its labels show up in the open page within a few seconds, marked **(AI)**. The frames stay *todo* for a person to review and press **Done**.
+
+1. Start the labeler and add games as usual (`./setup.sh`).
+2. Print the MCP server entry and add it to Antigravity's MCP settings (the raw `mcp_config.json` under *Manage MCP Servers*), or to any other MCP client:
+   ```
+   .venv/bin/hv-label mcp-config
+   ```
+3. Ask the agent something like: *"Use the hockey-labeler tools to label 20 frames from game livebarn_2026_11_14. Home team wears navy with gold numbers, away wears white and light blue."*
+4. Review its frames in the page. `hv-label status` reports how often reviewers kept the AI's class, team and number. Check this on a few dozen frames before trusting it at scale, and label the **test** game yourselves.
+
+The tools: `get_labeling_instructions`, `set_team_jerseys`, `list_frames_to_label`, `view_frame` (numbered boxes), `view_player_crops` (zoomed crops for reading numbers), `submit_frame_labels`, `labeling_progress`. The agent can never change a box a person edited or a frame a person marked done.
 
 **Rules:** box *every* person on the ice, including tiny or half-hidden ones (draw where the full body would be). Don't box the bench, fans, or off-ice staff. Boxes go from helmet to skates, without the stick. Players climbing over the boards during a line change count as on the ice once their skates touch it.
 

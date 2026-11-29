@@ -26,6 +26,7 @@ TEAMS = ["home", "away", "none"]           # "none" = referee / not on a team
 VISIBILITY = ["full", "partial", "guess"]
 STATUSES = ["todo", "done"]
 UNKNOWN = "unknown"
+SOURCES = ("yolo", "ai", "human")  # who last set the box: YOLO pre-label, an AI agent, or a person
 
 
 class LabelError(ValueError):
@@ -97,29 +98,50 @@ def clean_box(box: dict[str, Any], classes: list[str], width: int, height: int) 
     vis = box.get("visibility")
     if vis is not None and vis not in VISIBILITY:
         raise LabelError(f"visibility must be one of {VISIBILITY} or null, got {vis!r}")
-    return {
+    out = {
         "id": int(box.get("id") or 0),
         "cls": cls,
         "xyxy": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
         "team": team,
         "number": number,
         "visibility": vis,
-        "source": box.get("source") if box.get("source") in ("yolo", "human") else "human",
+        "source": box.get("source") if box.get("source") in SOURCES else "human",
     }
-
-
-def incomplete_boxes(frame: dict[str, Any]) -> list[str]:
-    """Reasons a frame can't be marked done yet: every box needs a team and a number (or 'unknown')."""
-    out = []
-    for i, b in enumerate(frame["boxes"], 1):
-        missing = [k for k in ("team", "number") if b.get(k) is None]
-        if missing:
-            out.append(f"box {i} ({b['cls']}) is missing {' and '.join(missing)}")
+    ai = box.get("ai")
+    if isinstance(ai, dict):  # the model's original suggestion, kept to measure how often reviewers change it
+        out["ai"] = {k: ai[k] for k in ("model", "cls", "team", "number", "team_conf", "number_conf") if k in ai}
     return out
 
 
+def ai_agreement(project: dict[str, Any]) -> dict[str, Any]:
+    """How often reviewed (done) boxes kept the model's suggestion, per field."""
+    fields = ("cls", "team", "number")
+    n = 0
+    same = {f: 0 for f in fields}
+    for fr in project["frames"]:
+        if fr["status"] != "done":
+            continue
+        for b in fr["boxes"]:
+            ai = b.get("ai")
+            if not ai:
+                continue
+            n += 1
+            for f in fields:
+                same[f] += ai.get(f) == b.get(f)
+    return {"boxes": n, **{f: (round(same[f] / n, 3) if n else None) for f in fields}}
+
+
+def incomplete_boxes(frame: dict[str, Any]) -> list[str]:
+    """Reasons a frame can't be marked done yet: every box needs a team.
+
+    A missing number is not a problem: it becomes 'unknown' when the frame is marked done.
+    """
+    return [f"box {i} ({b['cls']}) is missing a team" for i, b in enumerate(frame["boxes"], 1) if b.get("team") is None]
+
+
 def update_frame(project: dict[str, Any], frame_id: str, boxes: list[dict], status: str) -> dict[str, Any]:
-    """Replace a frame's boxes and status. A frame only becomes 'done' when every box is complete."""
+    """Replace a frame's boxes and status. A frame only becomes 'done' when every box has a team;
+    boxes left without a number are saved as 'unknown' at that point."""
     fr = find_frame(project, frame_id)
     if status not in STATUSES:
         raise LabelError(f"status must be one of {STATUSES}")
@@ -132,6 +154,9 @@ def update_frame(project: dict[str, Any], frame_id: str, boxes: list[dict], stat
         problems = incomplete_boxes(new)
         if problems:
             raise LabelError("can't mark done: " + "; ".join(problems))
+        for b in cleaned:
+            if b["number"] is None:
+                b["number"] = UNKNOWN
     fr.update(new)
     return fr
 

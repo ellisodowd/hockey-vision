@@ -40,6 +40,7 @@ kbd{background:#262a31;border:1px solid var(--line);border-radius:4px;padding:0 
 .keys{font-size:12.5px;color:var(--muted);line-height:1.9}
 .rules{font-size:12.5px;color:var(--muted);padding-left:18px;margin:4px 0}
 .muted{color:var(--muted)}
+.ai{color:#ffb070;font-size:12px}
 .modal{position:fixed;inset:0;background:#000a;display:none;align-items:flex-start;justify-content:center;padding:40px 16px;z-index:10;overflow-y:auto}
 .modal.open{display:flex}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 22px;width:min(760px,100%);position:relative}
@@ -107,7 +108,7 @@ pre.cmd{white-space:pre-wrap;background:#111316;border:1px solid var(--line);bor
       <button id="unk" title="Number not visible (U)">Unknown</button>
       <button id="clearNum" title="Not labeled yet">Clear</button>
     </div>
-    <div class="row"><label>Visible</label><span id="visBtns"></span></div>
+    <div class="row" title="How much of the PLAYER is visible (not the number). full: whole body in view. partial: partly hidden by someone, the boards or the frame edge. guess: mostly hidden, box drawn where the body would be. Optional."><label>Visible ⓘ</label><span id="visBtns"></span></div>
     <div class="row"><button id="del">Delete box (Del)</button></div>
   </div>
   <p id="noSel" class="muted">Click a box to edit it, or drag on the image to draw one.</p>
@@ -121,7 +122,7 @@ pre.cmd{white-space:pre-wrap;background:#111316;border:1px solid var(--line);bor
     <li>Box <b>every</b> person on the ice, even tiny or half-hidden ones (draw where the full body would be).</li>
     <li><b>Don't</b> box the bench, fans or off-ice staff. Delete pre-labels on them.</li>
     <li>Helmet to skates, no stick.</li>
-    <li>Number not readable, even in the clip? Mark <b>Unknown</b>.</li>
+    <li>Number not readable, even in the clip? Leave it blank: it's saved as <b>unknown</b>.</li>
     <li>Only press Done when every on-ice person has a complete box.</li>
   </ul>
 
@@ -158,6 +159,7 @@ let drag = null;         // {mode:'draw'|'move'|'resize'|'pan', ...}
 let spaceDown = false;
 let history = [];
 let saveTimer = null, saving = Promise.resolve();
+let rev = 0;  // server change counter; other writers (an AI agent) bump it
 
 // ------------------------------------------------------------------ server
 async function api(method, url, body){
@@ -170,6 +172,7 @@ function msg(text, kind=""){ const m=$("#msg"); m.textContent=text; m.className=
 
 async function load(){
   P = await api("GET", "/api/project");
+  rev = P.rev || 0;
   buildButtons();
   applyFilter();
   refreshHeader(); refreshPanel();
@@ -182,6 +185,7 @@ function showEmpty(on){ $("#empty").classList.toggle("show", on); }
 async function reloadProject(){
   const keep = frame() ? frame().id : null;
   P = await api("GET", "/api/project");
+  rev = Math.max(rev, P.rev || 0);
   applyFilter(); refreshHeader();
   if(!P.frames.length) return;
   showEmpty(false);
@@ -207,6 +211,7 @@ function save(status){
       const r = await api("PUT", `/api/frames/${id}`, payload);
       Object.assign(P.frames.find(x => x.id === id), r.frame);
       P.progress = r.progress;
+      rev = Math.max(rev, r.rev || 0);
       refreshHeader();
       return true;
     }catch(e){
@@ -318,7 +323,7 @@ function buildButtons(){
   mk($("#visBtns"), P.visibility, "visibility");
 }
 
-function incomplete(b){ return b.team == null || b.number == null; }
+function incomplete(b){ return b.team == null; }  // no number = "unknown" when the frame is marked done
 function numText(b){ return b.number == null ? "?" : b.number === "unknown" ? "unk" : "#" + b.number; }
 
 function refreshPanel(){
@@ -337,7 +342,7 @@ function refreshPanel(){
   boxes.forEach((b, i) => {
     const li = document.createElement("li");
     li.className = (i === sel ? "sel " : "") + (incomplete(b) ? "bad" : "");
-    li.innerHTML = `<span class="dot" style="background:${color(b)}"></span><span>${i+1}. ${b.cls} · ${b.team || "no team?"} · ${numText(b)}${b.source === "yolo" ? ' <span class="muted">(pre-label)</span>' : ""}</span>`;
+    li.innerHTML = `<span class="dot" style="background:${color(b)}"></span><span>${i+1}. ${b.cls} · ${b.team || "no team?"} · ${numText(b)}${b.source === "yolo" ? ' <span class="muted">(pre-label)</span>' : b.source === "ai" ? ' <span class="ai">(AI)</span>' : ""}</span>`;
     li.onclick = () => { sel = i; refreshPanel(); draw(); };
     ul.appendChild(li);
   });
@@ -462,7 +467,8 @@ window.addEventListener("mouseup", () => {
 cv.addEventListener("wheel", e => {
   e.preventDefault();
   const [mx, my] = mpos(e);
-  const k = Math.exp(-e.deltaY * 0.0015);
+  const dy = e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+  const k = Math.exp(-Math.max(-200, Math.min(200, dy)) * 0.005);
   const s = Math.max(0.05, Math.min(40, view.s * k));
   view.ox = mx - (mx - view.ox) * s / view.s; view.oy = my - (my - view.oy) * s / view.s; view.s = s;
   draw();
@@ -506,18 +512,24 @@ function purge(){
 $("#purge").onclick = purge;
 $("#unk").onclick = () => setField("number", "unknown");
 $("#clearNum").onclick = () => setField("number", null);
+// The number saves as you type (no Enter needed); after two digits the input lets go so the
+// next key is a shortcut again.
+function commitNum(){
+  const n = $("#num"), v = n.value, t = numTarget;
+  if(v === "" || !t || t.frame !== cur) return;
+  const i = boxes.indexOf(t.box);
+  if(i >= 0 && boxes[i].number !== parseInt(v, 10)) setField("number", parseInt(v, 10), i);
+  if(v.length >= 2) n.blur();
+}
 $("#num").addEventListener("input", e => {
   e.target.value = e.target.value.replace(/\D/g, "").slice(0, 2);
+  commitNum();
 });
 // The number box is bound to the box (and frame) that was selected when it got focus: clicking
 // another box blurs the input *after* the click changed the selection.
 let numTarget = null;
 $("#num").addEventListener("focus", () => { numTarget = {frame: cur, box: boxes[sel]}; });
-$("#num").addEventListener("change", e => {
-  const v = e.target.value, t = numTarget;
-  if(v === "" || !t || t.frame !== cur) return;
-  setField("number", parseInt(v, 10), boxes.indexOf(t.box));
-});
+$("#num").addEventListener("change", commitNum);
 $("#num").addEventListener("keydown", e => {
   if(e.key === "Enter" || e.key === "Tab" || e.key === "Escape"){
     e.preventDefault(); e.target.blur();
@@ -556,7 +568,7 @@ window.addEventListener("keydown", e => {
   if(/^[0-9]$/.test(k)){
     // 1-3 pick a class only with Shift held; otherwise digits start typing the jersey number.
     e.preventDefault();
-    const n = $("#num"); n.focus(); n.value = k;
+    const n = $("#num"); n.focus(); n.value = k; commitNum();
     return;
   }
 });
@@ -681,7 +693,7 @@ function openHelp(){
   openModal(`<h2>How to label a frame</h2>
     <ol class="steps">
       <li><b>Click a box</b> on a player. Press <kbd>H</kbd> home, <kbd>A</kbd> away, or <kbd>N</kbd> for a referee.</li>
-      <li><b>Type the jersey number</b> and press <kbd>Enter</kbd>. Can't read it? Press <kbd>V</kbd> to watch a few seconds around the frame, or <kbd>U</kbd> for unknown.</li>
+      <li><b>Type the jersey number</b>: it saves as you type. Can't read it? Press <kbd>V</kbd> to watch a few seconds around the frame, or just leave it blank: it's saved as unknown.</li>
       <li><b>Missing someone?</b> Drag on the image to draw a box. Goalie or referee? <kbd>Shift</kbd>+<kbd>2</kbd> / <kbd>Shift</kbd>+<kbd>3</kbd>.</li>
       <li>Press <kbd>X</kbd> to <b>remove the boxes you didn't touch</b> (bench, fans).</li>
       <li>Press <kbd>Enter</kbd> when <b>every person on the ice</b> has a box: the frame is saved as done and the next one opens.</li>
@@ -700,6 +712,24 @@ $("#gamesBtn").onclick = openGames;
 $("#emptyAdd").onclick = openGames;
 $("#exportBtn").onclick = openExport;
 $("#helpBtn").onclick = openHelp;
+
+// Pick up labels an AI agent (MCP) saved while this page is open.
+setInterval(async () => {
+  if(!P || modalOpen() || drag || saveTimer || document.hidden) return;
+  let r; try{ r = await api("GET", "/api/rev"); }catch{ return; }
+  if(r.rev <= rev) return;
+  const id = frame() ? frame().id : null;
+  const before = id ? JSON.stringify(frame().boxes) : null;
+  const untouched = id && JSON.stringify(boxes) === before;  // no unsaved local edits on this frame
+  await reloadProject();
+  if(id && untouched){
+    const f = P.frames.find(x => x.id === id);
+    if(f && JSON.stringify(f.boxes) !== before){
+      boxes = JSON.parse(JSON.stringify(f.boxes)); sel = -1; history = [];
+      refreshPanel(); draw(); msg("This frame was just labeled by the AI agent; review and press Done.", "ok");
+    }
+  }
+}, 3000);
 
 resize();
 load().catch(e => msg("Couldn't load project: " + e.message, "err"));

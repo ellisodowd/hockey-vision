@@ -7,6 +7,17 @@ Routes::
     GET  /api/videos             videos found under the data folder, with suggested game names
     POST /api/games              {"video", "game", "n", "start", "end", "prelabel"} -> {"job": id}
     GET  /api/jobs/<id>          progress of an add-game job
+    GET  /api/rev                change counter; the page polls it to pick up labels from an AI agent
+
+AI-agent routes (used by the MCP bridge, label/mcp_server.py)::
+
+    GET  /api/ai/instructions                labeling rules + jersey descriptions, as text
+    POST /api/ai/settings                    {"home", "away"} jersey descriptions
+    GET  /api/ai/frames?game=&limit=         frames still needing labels
+    GET  /api/ai/frames/<id>                 one frame's boxes (numbered) and size
+    GET  /api/ai/frames/<id>/annotated.jpg   the frame with numbered boxes drawn on it
+    GET  /api/ai/frames/<id>/crops.jpg?ids=  zoomed crops of boxes, for reading jersey numbers
+    POST /api/ai/frames/<id>/labels          {"labels": [...], "model", "notes"} -> applied labels
     POST /api/export             {"out", "test_games", "val_games", "val_frac"} -> export summary
     GET  /img/<frame_id>.jpg     a sampled frame
     GET  /video/<game>           the game video, with HTTP Range support so the page can seek
@@ -16,6 +27,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import re
 import threading
 import traceback
@@ -27,7 +39,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import unquote
 
 from label.project import (
-    CLASSES, FRAMES_DIR, TEAMS, VISIBILITY, LabelError, load_project, parse_time, progress, save_project,
+    CLASSES, FRAMES_DIR, TEAMS, VISIBILITY, LabelError, ai_agreement, load_project, parse_time, progress, save_project,
     update_frame,
 )
 
@@ -58,6 +70,9 @@ class Job:
                 "total": self.total, "message": self.message, "result": self.result}
 
 
+ACTIVE = ("queued", "loading", "sampling")
+
+
 class LabelApp:
     def __init__(
         self,
@@ -78,6 +93,10 @@ class LabelApp:
         self.detector_factory = detector_factory
         self._detectors: dict[int, Any] = {}
         self._probe_cache: dict[tuple[str, float], dict] = {}
+        self.rev = 0  # bumped on every saved change, so open pages can notice an agent's edits
+        from label.ai import AgentAPI
+
+        self.ai = AgentAPI(self)
 
     # ------------------------------------------------------------------ project
     def public_project(self) -> dict[str, Any]:
@@ -85,13 +104,15 @@ class LabelApp:
         videos = {g: {k: v for k, v in info.items() if k != "path"} for g, info in p["videos"].items()}
         return {"classes": p["classes"], "teams": TEAMS, "visibility": VISIBILITY, "videos": videos,
                 "frames": p["frames"], "progress": progress(p), "project_dir": str(self.dir),
-                "busy": any(j.state in ("queued", "loading", "sampling") for j in self.jobs.values())}
+                "busy": any(j.state in ACTIVE for j in self.jobs.values()),
+                "ai": ai_agreement(p), "rev": self.rev}
 
     def save_frame(self, frame_id: str, body: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             fr = update_frame(self.project, frame_id, body.get("boxes", []), body.get("status", "todo"))
             save_project(self.dir, self.project)
-            return {"frame": fr, "progress": progress(self.project)}
+            self.rev += 1
+            return {"frame": fr, "progress": progress(self.project), "rev": self.rev}
 
     # ------------------------------------------------------------------ videos
     def videos(self) -> list[dict[str, Any]]:
@@ -142,8 +163,8 @@ class LabelApp:
             raise LabelError(f"{e}: use seconds or H:MM:SS")
         if not 1 <= n <= 5000:
             raise LabelError("number of frames must be between 1 and 5000")
-        if any(j.state in ("queued", "loading", "sampling") for j in self.jobs.values()):
-            raise LabelError("another game is still being added; wait for it to finish")
+        if any(j.state in ACTIVE for j in self.jobs.values()):
+            raise LabelError("another job is still running; wait for it to finish")
         job = Job(game)
         self.jobs[job.id] = job
         args = dict(video=video, game=game, n=n, start_s=start_s, end_s=end_s,
@@ -176,6 +197,7 @@ class LabelApp:
                 with self.lock:
                     merge_game(self.project, a["game"], info, frames)
                     save_project(self.dir, self.project)
+                    self.rev += 1
                 job.result = counts
                 job.state = "done"
                 job.message = (f"Added {counts['added']} frames"
@@ -290,6 +312,10 @@ def make_handler(app: LabelApp):
             if path == "/api/project":
                 with app.lock:
                     return self._json(app.public_project())
+            if path == "/api/rev":
+                return self._json({"rev": app.rev})
+            if path.startswith("/api/ai/"):
+                return self._ai_get(path)
             if path == "/api/videos":
                 with app.lock:
                     return self._json({"data_dir": str(app.data_dir), "videos": app.videos()})
@@ -315,7 +341,42 @@ def make_handler(app: LabelApp):
                     return self._json(app.start_add_game(self._body()).public(), 202)
                 if path == "/api/export":
                     return self._json(app.export(self._body()))
+                if path == "/api/ai/settings":
+                    return self._json(app.ai.set_settings(self._body()))
+                m = re.fullmatch(rf"/api/ai/frames/{_ID}/labels", path)
+                if m:
+                    return self._json(app.ai.submit(m.group(1), self._body()))
             except (LabelError, json.JSONDecodeError) as e:
+                return self._error(400, str(e))
+            self._error(404, "not found")
+
+        def _ai_get(self, path: str):
+            from urllib.parse import parse_qs
+
+            q = {k: v[-1] for k, v in parse_qs(self.path.partition("?")[2]).items()}
+            try:
+                if path == "/api/ai/instructions":
+                    return self._json({"text": app.ai.instructions()})
+                if path == "/api/ai/frames":
+                    return self._json(app.ai.list_frames(game=q.get("game"), limit=int(q.get("limit", 20)),
+                                                          include_labeled=q.get("include_labeled") == "1"))
+                m = re.fullmatch(rf"/api/ai/frames/{_ID}", path)
+                if m:
+                    return self._json(app.ai.frame(m.group(1)))
+                m = re.fullmatch(rf"/api/ai/frames/{_ID}/(annotated|crops)\.jpg", path)
+                if m:
+                    if m.group(2) == "annotated":
+                        data = app.ai.annotated(m.group(1), max_side=int(q.get("max", 2560)))
+                    else:
+                        ids = [int(x) for x in q["ids"].split(",") if x.strip()] if q.get("ids") else None
+                        data = app.ai.crops(m.group(1), ids)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+            except (LabelError, ValueError) as e:
                 return self._error(400, str(e))
             self._error(404, "not found")
 
