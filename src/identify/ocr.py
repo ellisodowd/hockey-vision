@@ -61,9 +61,9 @@ class EasyOCRBackend:
             import easyocr
         except ImportError as e:  # pragma: no cover - optional dependency
             raise ValueError("EasyOCR backend needs `pip install easyocr`") from e
-        if gpu is None:  # default: use CUDA when available
+        if gpu is None:  # default: use a GPU when available (EasyOCR picks CUDA, then MPS)
             import torch
-            gpu = torch.cuda.is_available()
+            gpu = torch.cuda.is_available() or torch.backends.mps.is_available()
         self.reader = easyocr.Reader(["en"], gpu=gpu, verbose=False)
 
     def read(self, crops: Sequence[np.ndarray]) -> list[OCRRead]:  # pragma: no cover - needs model

@@ -38,6 +38,17 @@ def results_to_array(r) -> np.ndarray:
     ).astype(np.float32)
 
 
+def default_device() -> str:
+    """CUDA if available, else Apple-silicon MPS, else CPU. Ultralytics only auto-picks CUDA."""
+    import torch
+
+    if torch.cuda.is_available():
+        return "0"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 class Detector:
     def __init__(
         self,
@@ -52,9 +63,10 @@ class Detector:
         from ultralytics import YOLO  # lazy: heavy import
 
         self.model = YOLO(model_path)
+        self.device = device or default_device()
         self.names: dict[int, str] = dict(self.model.names)
         self.classes = resolve_classes(classes, self.names)
-        self.kw = dict(imgsz=imgsz, conf=conf, iou=iou, classes=self.classes, device=device, verbose=False)
+        self.kw = dict(imgsz=imgsz, conf=conf, iou=iou, classes=self.classes, device=self.device, verbose=False)
 
     def __call__(self, frame: np.ndarray) -> np.ndarray:
         return results_to_array(self.model.predict(frame, **self.kw)[0])
