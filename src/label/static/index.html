@@ -35,7 +35,7 @@ aside h3{margin:14px 0 6px;font-size:12px;text-transform:uppercase;letter-spacin
 #msg{min-height:20px;font-size:13px}
 #msg.err{color:var(--bad)}#msg.ok{color:var(--ok)}
 .status{padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600}
-.status.todo{background:#3b3320;color:#f3c969}.status.done{background:#183526;color:var(--ok)}
+.status.todo{background:#3b3320;color:#f3c969}.status.removed{background:#3a2024;color:#f08a8a}.status.done{background:#183526;color:var(--ok)}
 kbd{background:#262a31;border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:12px}
 .keys{font-size:12.5px;color:var(--muted);line-height:1.9}
 .rules{font-size:12.5px;color:var(--muted);padding-left:18px;margin:4px 0}
@@ -73,12 +73,13 @@ pre.cmd{white-space:pre-wrap;background:#111316;border:1px solid var(--line);bor
   <select id="frameSel"></select>
   <button id="next" title="Next frame (→)">▶</button>
   <button id="nextTodo" title="Next unfinished frame">Next todo</button>
-  <select id="filter"><option value="all">All frames</option><option value="todo">Todo only</option><option value="done">Done only</option></select>
+  <select id="filter"><option value="all">All frames</option><option value="todo">Todo only</option><option value="done">Done only</option><option value="removed">Removed</option></select>
   <span id="frameStatus" class="status todo">todo</span>
   <span class="sp"></span>
   <label class="muted">clip ±<input id="ctx" type="number" min="0.5" max="15" step="0.5" value="3" style="width:56px">s</label>
   <button id="play" title="Play the clip around this frame (V)">▶ Clip</button>
   <button id="fit" title="Fit image (F)">Fit</button>
+  <button id="removeFrame" title="Leave this frame out of the dataset, e.g. intermission or a kids game (R). Press again to restore.">Remove frame</button>
   <button id="done" class="primary" title="Mark done and go to next (Enter)">Done ✓</button>
   <button id="exportBtn" title="Export a training dataset">Export</button>
   <button id="helpBtn" title="How to label">?</button>
@@ -133,7 +134,7 @@ pre.cmd{white-space:pre-wrap;background:#111316;border:1px solid var(--line);bor
     <kbd>Tab</kbd> next box · <kbd>⇧1</kbd><kbd>⇧2</kbd><kbd>⇧3</kbd> class<br>
     <kbd>H</kbd> home · <kbd>A</kbd> away · <kbd>N</kbd> no team<br>
     <kbd>0-9</kbd> type number · <kbd>U</kbd> unknown · <kbd>Del</kbd> delete<br>
-    <kbd>V</kbd> play / close clip · <kbd>←</kbd><kbd>→</kbd> frames · <kbd>Enter</kbd> done + next<br>
+    <kbd>V</kbd> play / close clip · <kbd>←</kbd><kbd>→</kbd> frames · <kbd>Enter</kbd> done + next · <kbd>R</kbd> remove / restore frame<br>
     <kbd>X</kbd> remove untouched pre-labels · <kbd>Ctrl/⌘ Z</kbd> undo
   </div>
 </aside>
@@ -177,7 +178,7 @@ async function load(){
   applyFilter();
   refreshHeader(); refreshPanel();
   if(!P.frames.length){ showEmpty(true); openGames(); return; }
-  const firstTodo = P.frames.findIndex(f => f.status !== "done");
+  const firstTodo = P.frames.findIndex(f => f.status === "todo");
   await openFrame(firstTodo >= 0 ? firstTodo : 0);
   maybeHelp();
 }
@@ -191,7 +192,7 @@ async function reloadProject(){
   showEmpty(false);
   const i = keep ? P.frames.findIndex(f => f.id === keep) : -1;
   if(i >= 0){ cur = i; $("#frameSel").value = i; }
-  else { cur = -1; const t = P.frames.findIndex(f => f.status !== "done"); await openFrame(t >= 0 ? t : 0); }
+  else { cur = -1; const t = P.frames.findIndex(f => f.status === "todo"); await openFrame(t >= 0 ? t : 0); }
 }
 
 function frame(){ return P.frames[cur]; }
@@ -231,13 +232,13 @@ function save(status){
 // ------------------------------------------------------------------ frames
 function applyFilter(){
   const f = $("#filter").value;
-  order = P.frames.map((_, i) => i).filter(i => f === "all" || (P.frames[i].status === "done") === (f === "done"));
+  order = P.frames.map((_, i) => i).filter(i => f === "all" || P.frames[i].status === f);
   const s = $("#frameSel"); s.innerHTML = "";
   for(const i of order){
     const fr = P.frames[i];
     const o = document.createElement("option");
     o.value = i;
-    o.textContent = `${fr.status === "done" ? "✓" : "·"} ${fr.video} ${fmtTime(fr.t)} (#${fr.frame})`;
+    o.textContent = `${mark(fr.status)} ${fr.video} ${fmtTime(fr.t)} (#${fr.frame})`;
     s.appendChild(o);
   }
   if(cur >= 0) s.value = cur;
@@ -270,11 +271,21 @@ function nextTodo(){
   const n = P.frames.length;
   for(let k = 1; k <= n; k++){
     const i = (cur + k) % n;
-    if(P.frames[i].status !== "done") return openFrame(i);
+    if(P.frames[i].status === "todo") return openFrame(i);
   }
   msg("Every frame is done 🎉", "ok");
 }
 
+const mark = s => s === "done" ? "✓" : s === "removed" ? "✕" : "·";
+async function toggleRemove(){
+  const f = frame(); if(!f) return;
+  const restoring = f.status === "removed";
+  const ok = await save(restoring ? "todo" : "removed");
+  if(!ok) return;
+  applyFilter();
+  if(restoring) msg("Frame restored (todo).", "ok");
+  else { msg("Frame removed from the dataset (R or the Removed filter to restore).", "ok"); nextTodo(); }
+}
 async function markDone(){
   const ok = await save("done");
   if(ok){ msg("Saved as done.", "ok"); applyFilter(); nextTodo(); }
@@ -282,11 +293,12 @@ async function markDone(){
 
 function refreshHeader(){
   const p = P.progress;
-  $("#progress").textContent = `${p.done}/${p.total} done`;
+  $("#progress").textContent = `${p.done}/${p.total} done` + (p.removed ? ` · ${p.removed} removed` : "");
+  if(frame()) $("#removeFrame").textContent = frame().status === "removed" ? "Restore frame" : "Remove frame";
   const st = frame() ? frame().status : "todo";
   const el = $("#frameStatus"); el.textContent = st; el.className = "status " + st;
   const opt = $("#frameSel").querySelector(`option[value="${cur}"]`);
-  if(opt && frame()) opt.textContent = `${st === "done" ? "✓" : "·"} ${frame().video} ${fmtTime(frame().t)} (#${frame().frame})`;
+  if(opt && frame()) opt.textContent = `${mark(st)} ${frame().video} ${fmtTime(frame().t)} (#${frame().frame})`;
 }
 
 // ------------------------------------------------------------------ editing
@@ -502,6 +514,7 @@ $("#frameSel").onchange = e => openFrame(+e.target.value);
 $("#filter").onchange = applyFilter;
 $("#fit").onclick = fit;
 $("#done").onclick = markDone;
+$("#removeFrame").onclick = toggleRemove;
 $("#del").onclick = deleteSel;
 function purge(){
   const n = boxes.filter(b => b.source === "yolo").length;
@@ -558,6 +571,7 @@ window.addEventListener("keydown", e => {
   if(k === "v" || k === "V"){ if($("#clip").style.display === "flex") closeClip(); else playClip(); return; }
   if(k === "f" || k === "F"){ fit(); return; }
   if(k === "x" || k === "X"){ purge(); return; }
+  if(k === "r" || k === "R"){ toggleRemove(); return; }
   if(sel < 0) return;
   if(k === "Delete" || k === "Backspace"){ e.preventDefault(); deleteSel(); return; }
   const lower = k.toLowerCase();

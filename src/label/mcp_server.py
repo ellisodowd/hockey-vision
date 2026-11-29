@@ -129,7 +129,7 @@ def labeling_progress() -> str:
     """Overall progress: frames done by people, frames labeled by AI and waiting for review, and how often
     reviewers kept the AI's labels."""
     p = _http("GET", "/api/project")
-    ai_waiting = sum(1 for f in p["frames"] if f["status"] != "done" and "autolabel" in f)
+    ai_waiting = sum(1 for f in p["frames"] if f["status"] == "todo" and "autolabel" in f)
     return json.dumps({"frames": p["progress"]["total"], "done_by_people": p["progress"]["done"],
                        "ai_labeled_waiting_review": ai_waiting, "by_game": p["progress"]["by_game"],
                        "review_agreement_with_ai": p.get("ai")}, indent=1)

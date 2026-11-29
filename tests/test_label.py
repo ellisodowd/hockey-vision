@@ -79,6 +79,30 @@ def test_done_requires_team_and_number(project):
     assert fr["status"] == "done" and [b["id"] for b in fr["boxes"]] == [1, 2]
 
 
+def test_removed_frames_leave_progress_ai_and_export(project, tmp_path):
+    from label.ai import AgentAPI
+    from label.project import progress
+    p = load_project(project)
+    a, b = p["frames"][0]["id"], p["frames"][1]["id"]
+    update_frame(p, a, [box()], "done")
+    update_frame(p, b, [box(team=None)], "removed")  # incomplete boxes are fine on a removed frame
+    pr = progress(p)
+    assert (pr["done"], pr["total"], pr["removed"]) == (1, 9, 1)
+
+    class App:  # minimal stand-in for LabelApp
+        lock = threading.Lock(); dir = project; project = p; rev = 0
+    api = AgentAPI(App())
+    assert b not in [f["frame_id"] for f in api.list_frames(limit=50)["frames"]]
+    with pytest.raises(LabelError, match="removed"):
+        api.submit(b, {"labels": []})
+    save_project(project, p)
+    export_dataset(project, tmp_path / "ds")
+    names = {f.stem for f in (tmp_path / "ds" / "images").rglob("*.jpg")}
+    assert a in names and b not in names
+    update_frame(p, b, [box()], "todo")  # restore
+    assert progress(p)["total"] == 10
+
+
 def test_save_is_atomic_roundtrip(tmp_path):
     p = {"version": 1, "classes": ["player"], "videos": {}, "frames": []}
     save_project(tmp_path, p)

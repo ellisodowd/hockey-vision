@@ -108,10 +108,10 @@ def status(project: Path = typer.Option(DEFAULT_PROJECT, "--project")) -> None:
 
     proj = load_project(project)
     p = progress(proj)
-    typer.echo(f"{p['done']}/{p['total']} frames done")
+    typer.echo(f"{p['done']}/{p['total']} frames done" + (f" ({p['removed']} removed)" if p["removed"] else ""))
     for game, g in sorted(p["by_game"].items()):
         typer.echo(f"  {game}: {g['done']}/{g['total']}")
-    waiting = sum(1 for f in proj["frames"] if f["status"] != "done" and "autolabel" in f)
+    waiting = sum(1 for f in proj["frames"] if f["status"] == "todo" and "autolabel" in f)
     a = ai_agreement(proj)
     if waiting or a["boxes"]:
         typer.echo(f"AI-labeled frames waiting for review: {waiting}")
