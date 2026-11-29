@@ -103,11 +103,34 @@ def serve(
 
 @app.command()
 def status(project: Path = typer.Option(DEFAULT_PROJECT, "--project")) -> None:
-    """Show labeling progress per game."""
-    p = progress(load_project(project))
+    """Show labeling progress per game, and how often reviewers kept AI labels."""
+    from label.project import ai_agreement
+
+    proj = load_project(project)
+    p = progress(proj)
     typer.echo(f"{p['done']}/{p['total']} frames done")
     for game, g in sorted(p["by_game"].items()):
         typer.echo(f"  {game}: {g['done']}/{g['total']}")
+    waiting = sum(1 for f in proj["frames"] if f["status"] != "done" and "autolabel" in f)
+    a = ai_agreement(proj)
+    if waiting or a["boxes"]:
+        typer.echo(f"AI-labeled frames waiting for review: {waiting}")
+    if a["boxes"]:
+        pct = lambda v: "n/a" if v is None else f"{v:.0%}"  # noqa: E731
+        typer.echo(f"Reviewed AI boxes: {a['boxes']}; kept class {pct(a['cls'])}, team {pct(a['team'])}, number {pct(a['number'])}")
+
+
+@app.command("mcp-config")
+def mcp_config() -> None:
+    """Print the MCP server entry to paste into Antigravity (or any MCP client)."""
+    import json
+    import shutil
+    import sys
+
+    exe = Path(sys.executable).with_name("hv-label-mcp")
+    cmd = str(exe) if exe.exists() else (shutil.which("hv-label-mcp") or "hv-label-mcp")
+    typer.echo(json.dumps({"mcpServers": {"hockey-labeler": {"command": cmd}}}, indent=2))
+    typer.echo("\nKeep the labeler running (./setup.sh or hv-label) while the agent works.", err=True)
 
 
 @app.command()

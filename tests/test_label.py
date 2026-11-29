@@ -68,9 +68,13 @@ def test_clean_box_validates_and_clips():
 def test_done_requires_team_and_number(project):
     p = load_project(project)
     fid = p["frames"][0]["id"]
-    with pytest.raises(LabelError, match="missing number"):
-        update_frame(p, fid, [box(number=None)], "done")
+    with pytest.raises(LabelError, match="missing a team"):
+        update_frame(p, fid, [box(team=None)], "done")
     assert p["frames"][0]["status"] == "todo"  # rejected update leaves the frame untouched
+    fr = update_frame(p, fid, [box(number=None)], "todo")
+    assert fr["boxes"][0]["number"] is None  # a todo frame keeps "not labeled yet"
+    fr = update_frame(p, fid, [box(number=None)], "done")
+    assert fr["boxes"][0]["number"] == "unknown"  # blank number defaults to unknown on done
     fr = update_frame(p, fid, [box(number="unknown"), box(team="none", number=3)], "done")
     assert fr["status"] == "done" and [b["id"] for b in fr["boxes"]] == [1, 2]
 
@@ -199,9 +203,9 @@ def test_server_api_roundtrip(server):
     st, h, body = _req(f"{url}/img/{fid}.jpg")
     assert st == 200 and h["Content-Type"] == "image/jpeg" and body[:2] == b"\xff\xd8"
 
+    st, _, body = _req(f"{url}/api/frames/{fid}", "PUT", {"boxes": [box(team=None)], "status": "done"})
+    assert st == 400 and b"missing a team" in body
     st, _, body = _req(f"{url}/api/frames/{fid}", "PUT", {"boxes": [box(number=None)], "status": "done"})
-    assert st == 400 and b"missing number" in body
-    st, _, body = _req(f"{url}/api/frames/{fid}", "PUT", {"boxes": [box(number="unknown")], "status": "done"})
     assert st == 200 and json.loads(body)["progress"]["done"] == 1
     assert load_project(proj)["frames"][0]["boxes"][0]["number"] == "unknown"  # persisted to disk
 
@@ -338,3 +342,116 @@ def test_hv_label_without_args_serves(monkeypatch):
     monkeypatch.setattr(cli, "serve", lambda **kw: called.update(kw))
     res = CliRunner().invoke(cli.app, [])
     assert res.exit_code == 0 and called["project"] == cli.DEFAULT_PROJECT and called["data"] == cli.DEFAULT_DATA
+
+
+# ---------------------------------------------------------------- AI agent (MCP) labeling
+def test_agent_api_label_by_box_number(server):
+    url, proj = server
+    st, _, raw = _req(url + "/api/ai/instructions")
+    assert st == 200 and "NOT set yet" in json.loads(raw)["text"]
+    assert _req(url + "/api/ai/settings", "POST", {"home": "navy", "away": ""})[0] == 400
+    _req(url + "/api/ai/settings", "POST", {"home": "navy with gold", "away": "white with blue"})
+    assert "navy with gold" in json.loads(_req(url + "/api/ai/instructions")[2])["text"]
+
+    lst = json.loads(_req(url + "/api/ai/frames?limit=3")[2])
+    assert lst["remaining"] == 10 and len(lst["frames"]) == 3
+    fid = lst["frames"][0]["frame_id"]
+    fr = json.loads(_req(f"{url}/api/ai/frames/{fid}")[2])
+    assert fr["boxes"][0]["box_id"] == 1 and fr["boxes"][0]["box_2d"] == [125, 31, 562, 125]  # (10,20,40,90) in 320x160
+    st, h, img = _req(f"{url}/api/ai/frames/{fid}/annotated.jpg")
+    assert st == 200 and img[:2] == b"\xff\xd8"
+    st, _, img = _req(f"{url}/api/ai/frames/{fid}/crops.jpg?ids=1")
+    assert st == 200 and img[:2] == b"\xff\xd8"
+    assert _req(f"{url}/api/ai/frames/{fid}/crops.jpg?ids=9")[0] == 400
+
+    labels = [{"box_id": 1, "cls": "player", "team": "home", "number": 17},
+              {"box_2d": [100, 600, 600, 700], "cls": "referee", "team": "home", "number": 99},
+              {"box_id": 7, "cls": "player", "team": "home"},
+              {"cls": "player", "team": "away"}]
+    assert _req(f"{url}/api/ai/frames/{fid}/labels", "POST", {"labels": labels, "frame_version": "stale"})[0] == 400
+    st, _, raw = _req(f"{url}/api/ai/frames/{fid}/labels", "POST",
+                      {"labels": labels, "frame_version": fr["frame_version"], "model": "test"})
+    r = json.loads(raw)
+    assert st == 200 and r["labeled"] == 1 and r["added"] == 1 and len(r["errors"]) == 2 and r["frames_remaining"] == 9
+    saved = load_project(proj)["frames"][0]
+    assert saved["status"] == "todo" and saved["autolabel"]["model"] == "test"  # a person still reviews
+    b1, b2 = saved["boxes"]
+    assert b1["source"] == "ai" and b1["number"] == 17 and b1["ai"]["number"] == 17
+    assert b2["team"] == "none" and b2["xyxy"] == [192.0, 16.0, 224.0, 96.0]  # referee forced to team none
+    assert json.loads(_req(url + "/api/rev")[2])["rev"] >= 1  # open pages notice
+
+    # remove a bench box; a person's edit is never overwritten; done frames are off limits
+    fr = json.loads(_req(f"{url}/api/ai/frames/{fid}")[2])
+    r = json.loads(_req(f"{url}/api/ai/frames/{fid}/labels", "POST",
+                        {"labels": [{"box_id": 2, "on_ice": False}], "frame_version": fr["frame_version"]})[2])
+    assert r["removed"] == 1 and r["boxes_now"] == 1
+    _req(f"{url}/api/frames/{fid}", "PUT", {"boxes": [box(number=5)], "status": "todo"})
+    fr = json.loads(_req(f"{url}/api/ai/frames/{fid}")[2])
+    r = json.loads(_req(f"{url}/api/ai/frames/{fid}/labels", "POST",
+                        {"labels": [{"box_id": 1, "on_ice": False}], "frame_version": fr["frame_version"]})[2])
+    assert r["skipped_human"] == [1] and load_project(proj)["frames"][0]["boxes"][0]["number"] == 5
+    _req(f"{url}/api/frames/{fid}", "PUT", {"boxes": [box()], "status": "done"})
+    assert _req(f"{url}/api/ai/frames/{fid}/labels", "POST", {"labels": []})[0] == 400
+
+
+def test_ai_agreement_after_review(server):
+    url, proj = server
+    fid = json.loads(_req(url + "/api/ai/frames")[2])["frames"][0]["frame_id"]
+    fr = json.loads(_req(f"{url}/api/ai/frames/{fid}")[2])
+    _req(f"{url}/api/ai/frames/{fid}/labels", "POST",
+         {"labels": [{"box_id": 1, "cls": "player", "team": "home", "number": 17}], "frame_version": fr["frame_version"]})
+    b = load_project(proj)["frames"][0]["boxes"][0]
+    _req(f"{url}/api/frames/{fid}", "PUT", {"boxes": [{**b, "number": 71, "source": "human"}], "status": "done"})
+    from label.project import ai_agreement
+
+    a = ai_agreement(load_project(proj))
+    assert a == {"boxes": 1, "cls": 1.0, "team": 1.0, "number": 0.0}
+
+
+def test_mcp_server_end_to_end(server):
+    """A real MCP client launches hv-label-mcp over stdio, like Antigravity does, and labels a frame."""
+    import asyncio
+    import os
+    import sys
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    url, proj = server
+    params = StdioServerParameters(command=sys.executable, args=["-m", "label.mcp_server"],
+                                   env={**os.environ, "HV_LABEL_URL": url})
+
+    async def run():
+        async with stdio_client(params) as (r, w):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                names = {t.name for t in (await s.list_tools()).tools}
+                assert {"get_labeling_instructions", "list_frames_to_label", "view_frame",
+                        "view_player_crops", "submit_frame_labels", "set_team_jerseys", "labeling_progress"} <= names
+                await s.call_tool("set_team_jerseys", {"home": "navy", "away": "white"})
+                lst = json.loads((await s.call_tool("list_frames_to_label", {"limit": 2})).content[0].text)
+                fid = lst["frames"][0]["frame_id"]
+                v = await s.call_tool("view_frame", {"frame_id": fid})
+                assert v.content[0].type == "image" and v.content[0].mimeType == "image/jpeg"
+                info = json.loads(v.content[1].text)
+                c = await s.call_tool("view_player_crops", {"frame_id": fid, "box_ids": [1]})
+                assert c.content[0].type == "image"
+                res = await s.call_tool("submit_frame_labels", {
+                    "frame_id": fid, "frame_version": info["frame_version"],
+                    "labels": [{"box_id": 1, "cls": "goalie", "team": "away", "number": "unknown"}]})
+                assert "1 labeled" in res.content[0].text and not res.isError
+                bad = await s.call_tool("view_frame", {"frame_id": "nope"})
+                assert bad.isError and "no frame" in bad.content[0].text
+        return fid
+
+    fid = asyncio.run(run())
+    b = next(f for f in load_project(proj)["frames"] if f["id"] == fid)["boxes"][0]
+    assert b["cls"] == "goalie" and b["team"] == "away" and b["source"] == "ai"
+
+
+def test_mcp_reports_when_labeler_is_down(monkeypatch):
+    import label.mcp_server as m
+
+    monkeypatch.setattr(m, "BASE", "http://127.0.0.1:9")
+    with pytest.raises(m.LabelerError, match="isn't running"):
+        m.get_labeling_instructions()
