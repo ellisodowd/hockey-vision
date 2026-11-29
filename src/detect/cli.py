@@ -18,7 +18,7 @@ def main(
     conf: float = typer.Option(0.25, "--conf"),
     iou: float = typer.Option(0.7, "--iou", help="NMS IoU threshold."),
     classes: Optional[str] = typer.Option(None, "--classes", help="Comma-separated class names or ids, e.g. 'person,sports ball'. Default: all."),
-    device: Optional[str] = typer.Option(None, "--device", help="'cpu', '0', 'mps', ... Default: Ultralytics picks."),
+    device: Optional[str] = typer.Option(None, "--device", help="'cpu', '0', 'mps', ... Default: CUDA, then MPS, then CPU."),
     start: int = typer.Option(0, "--start", help="First frame index (0-based)."),
     end: Optional[int] = typer.Option(None, "--end", help="Stop before this frame index."),
     stride: int = typer.Option(1, "--stride", help="Process every Nth frame (ignored with --n-frames)."),
