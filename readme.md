@@ -138,6 +138,7 @@ To make ground truth, run `hv-seq --video <game.mp4> --out data/tracking/train -
 | `verify` (`#17?W`) | yes, with #17 as the prior | 2 reads of #17 confirm it; a different number must clear the full lock bar (this also fixes ID swaps) |
 | `skipped` (class check, e.g. a referee) | **no** | its majority class changes to one that is not skipped |
 
+**View quality.** Each OCR read counts as `confidence × quality`, where quality (0–1) is box height divided by `--good-box-h` (capped at 1), times crop sharpness divided by `--sharp-ref` (also capped). Sharpness is the Laplacian variance divided by the pixel variance, so it measures blur, not jersey brightness. One big, sharp view of the back therefore outweighs several small or blurry side views, and a misread from poor views alone rarely reaches `--lock-weight`.
 
 **Rechecks.** A locked track is still read every `--recheck-every` frames (default 30), but only when the view's quality is at least `--recheck-quality`, so rechecks go to moments when the number is likely readable. Votes keep adding up after the lock. When another number has more weight than the locked one and clears the lock bar, the track switches to it. This fixes players who were misread early and whose number becomes clear later. `--recheck-every 0` turns rechecks off. The summary reports `rechecks` per track.
 
