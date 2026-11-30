@@ -26,6 +26,28 @@ from track.registry import ULTRALYTICS_TRACKERS, build_tracker
 from viz import VideoSink, draw_tracks
 
 
+def skip_class_ids(spec, names: dict[int, str]) -> tuple[int, ...]:
+    """Class check: 'referee' or 'referee,2' -> class ids in this model. None / '' -> () (off).
+
+    Names the model doesn't have are skipped with a warning (the COCO model has no 'referee'),
+    so the same command works with any detector."""
+    if not spec:
+        return ()
+    by_name = {v.lower(): k for k, v in names.items()}
+    out, missing = [], []
+    for tok in (t.strip() for t in str(spec).split(",")):
+        if tok.isdigit() and int(tok) in names:
+            out.append(int(tok))
+        elif tok.lower() in by_name:
+            out.append(by_name[tok.lower()])
+        elif tok:
+            missing.append(tok)
+    if missing:
+        print(f"class check: model has no class {', '.join(map(repr, missing))} "
+              f"(it has {', '.join(names.values()) if len(names) <= 10 else f'{len(names)} classes'}); not skipping it")
+    return tuple(sorted(set(out)))
+
+
 def run_track(
     *,
     model_path: str,
@@ -67,11 +89,13 @@ def run_track(
         from identify.roster import Roster
         from identify.team import TeamAssigner
 
+        id_kw = dict(identity_kwargs or {})
+        id_kw["skip_classes"] = skip_class_ids(id_kw.pop("skip_classes", None), det.names)
         mgr = IdentityManager(
             build_ocr(ocr),
             roster=Roster.load(roster),
             teams=TeamAssigner() if teams else None,
-            config=IdentityConfig(**(identity_kwargs or {})),
+            config=IdentityConfig(**id_kw),
         )
 
     rows, ids, id_rows, timing_rows = [], set(), [], []

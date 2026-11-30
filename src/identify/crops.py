@@ -40,6 +40,21 @@ def torso_crop(
     return crop
 
 
+def sharpness(crop: np.ndarray, height: int = 64) -> float:
+    """Blur score: variance of the Laplacian divided by the variance of the pixels, on the crop
+    resized to a fixed ``height``. High when edges are crisp, low under motion blur. Dividing by
+    the pixel variance makes it independent of contrast (a dark jersey is not "blurrier" than a
+    white one), and the fixed size makes it comparable across box sizes. 0 for a flat crop."""
+    if crop is None or crop.size == 0:
+        return 0.0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    s = height / gray.shape[0]
+    gray = cv2.resize(gray, (max(1, int(round(gray.shape[1] * s))), height), interpolation=cv2.INTER_AREA)
+    gray = gray.astype(np.float64)
+    v = gray.var()
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var() / v) if v > 1e-6 else 0.0
+
+
 def jersey_color(frame: np.ndarray, xyxy) -> Optional[np.ndarray]:
     """Median Lab color of the central torso, a cheap team-color feature (3,) float32.
 

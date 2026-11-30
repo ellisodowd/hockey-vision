@@ -44,6 +44,13 @@ def main(
     lock_reads: int = typer.Option(3, "--lock-reads", help="Agreeing reads needed to lock a number."),
     min_read_conf: float = typer.Option(0.5, "--min-read-conf", help="Ignore OCR reads below this confidence."),
     min_box_h: float = typer.Option(60.0, "--min-box-h", help="Skip OCR on boxes shorter than this (px)."),
+    lock_weight: float = typer.Option(1.5, "--lock-weight", help="Summed vote weight (OCR conf x view quality) a number needs to lock."),
+    good_box_h: float = typer.Option(150.0, "--good-box-h", help="Boxes at least this tall (px) get full size quality; 0 ignores size."),
+    sharp_ref: float = typer.Option(0.3, "--sharp-ref", help="Crop sharpness that counts as fully sharp (~median on LiveBarn 4K); 0 ignores blur."),
+    recheck_every: int = typer.Option(30, "--recheck-every", help="Re-read locked tracks every N processed frames, on good views only; 0 = never."),
+    recheck_quality: float = typer.Option(0.6, "--recheck-quality", help="Min view quality (0-1) for a recheck read of a locked track."),
+    class_check: bool = typer.Option(True, "--class-check/--no-class-check", help="Check each track's detector class before OCR; tracks of a --skip-classes class (e.g. referee) are never read."),
+    skip_classes: str = typer.Option("referee", "--skip-classes", help="Classes the class check skips, names or ids. Names the model lacks (e.g. COCO has no referee) are ignored with a warning."),
 ) -> None:
     """Run detector + tracker over --source and write MOT-format tracks for hv-eval."""
     if not source.exists():
@@ -74,7 +81,10 @@ def main(
             save_video=save_video, video_scale=video_scale, tracker_kwargs=kwargs,
             identify=identify, ocr=ocr, roster=str(roster) if roster else None, teams=teams,
             identity_kwargs=dict(ocr_every=ocr_every, lock_reads=lock_reads,
-                                 min_read_conf=min_read_conf, min_box_h=min_box_h),
+                                 min_read_conf=min_read_conf, min_box_h=min_box_h,
+                                 lock_weight=lock_weight, good_box_h=good_box_h, sharp_ref=sharp_ref,
+                                 recheck_every=recheck_every, recheck_quality=recheck_quality,
+                                 skip_classes=skip_classes if class_check else None),
         )
     except ValueError as e:
         typer.echo(f"error: {e}", err=True)

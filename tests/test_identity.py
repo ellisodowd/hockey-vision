@@ -36,8 +36,12 @@ def scene(players):
     return frame, np.array(rows, np.float32)
 
 
+# State-machine tests use quality 1 for every view; the quality tests below turn it back on.
+NEUTRAL_QUALITY = dict(good_box_h=0, sharp_ref=0)
+
+
 def mgr(ocr, **cfg):
-    return IdentityManager(ocr, config=IdentityConfig(ocr_every=1, **cfg))
+    return IdentityManager(ocr, config=IdentityConfig(ocr_every=1, **{**NEUTRAL_QUALITY, **cfg}))
 
 
 def run(m, seq, events=None):
@@ -138,7 +142,7 @@ class OneTeam:
 
 def test_duplicate_number_on_same_team():
     ocr = CountingOCR()
-    m = IdentityManager(ocr, teams=OneTeam(), config=IdentityConfig(ocr_every=1))
+    m = IdentityManager(ocr, teams=OneTeam(), config=IdentityConfig(ocr_every=1, **NEUTRAL_QUALITY))
     # track 1 locks #17 over 6 frames (more vote weight); track 2 appears later also reading 17
     seq = [[(1, 100, 17)]] * 3 + [[(1, 100, 17), (2, 600, 17)]] * 3
     ids = run(m, seq)
@@ -261,3 +265,160 @@ def test_bytetrack_reports_reactivation():
         trk.update(np.array(dets, np.float32).reshape(-1, 6))
         flags.append(trk.last_events.get(1, TrackEvent()).reactivated)
     assert flags.index(True) == 12 and sum(flags) == 1
+
+
+# ---------------------------------------------------------------- view quality + rechecks
+
+def tall_scene(players):
+    """players: list of (track_id, x, number, box_h): like scene() but with a per-box height."""
+    frame = np.zeros((H, W, 3), np.uint8)
+    rows = []
+    for tid, x, num, bh in players:
+        frame[50:50 + bh, x:x + BOX_W] = 10 * num
+        rows.append([x, 50, x + BOX_W, 50 + bh, tid, 0.9, 0])
+    return frame, np.array(rows, np.float32)
+
+
+def run_tall(m, seq):
+    out = None
+    for f, players in enumerate(seq, start=1):
+        frame, tracks = tall_scene(players)
+        out = m.step(f, frame, tracks)
+    return out
+
+
+def test_small_views_need_more_reads_to_lock():
+    # 60 px box -> size quality 0.4 -> 0.36 weight per read: lock_weight 1.5 needs 5 reads, not 3
+    ocr = CountingOCR()
+    m = mgr(ocr, recheck_every=0, good_box_h=150)
+    ids = run_tall(m, [[(1, 100, 17, 60)]] * 10)
+    assert ids[0].state == IdState.LOCKED and ids[0].number == 17
+    assert ocr.calls == 5
+
+    ocr2 = CountingOCR()
+    run_tall(mgr(ocr2, recheck_every=0, good_box_h=150), [[(1, 100, 17, 150)]] * 10)
+    assert ocr2.calls == 3  # full-quality views lock at lock_reads
+
+
+def test_recheck_fixes_early_misread_from_poor_views():
+    ocr = CountingOCR()
+    # size quality only (sharpness off): with sharpness on, the flat synthetic small crops also
+    # score as blurry and #11 never locks at all; here we want it to lock and the recheck to fix it
+    m = mgr(ocr, recheck_every=2, good_box_h=150)
+    early = [[(1, 100, 11, 60)]] * 6      # small, side-on views: misread as 11, locks after 5
+    later = [[(1, 100, 17, 150)]] * 12    # number turns to the camera, big and sharp
+    ids = run_tall(m, early + later)
+    assert ids[0].state == IdState.LOCKED and ids[0].number == 17
+    reassigned = [e for e in m.events if e["event"] == "reassigned"]
+    assert len(reassigned) == 1 and reassigned[0]["detail"] == "was #11 (recheck)"
+    assert m.summary()["per_track"][1]["rechecks"] > 0
+
+
+def test_recheck_waits_for_good_views_and_keeps_correct_lock():
+    ocr = CountingOCR()
+    m = mgr(ocr, recheck_every=2, good_box_h=150)
+    lock = [[(1, 100, 17, 150)]] * 3      # locks #17 on 3 good reads
+    small = [[(1, 100, 17, 60)]] * 10     # quality 0.4 < recheck_quality: no rechecks
+    good = [[(1, 100, 17, 150)]] * 3      # rechecks resume on good views and agree
+    run_tall(m, lock)
+    assert ocr.calls == 3
+    run_tall(m, small)
+    assert ocr.calls == 3
+    ids = run_tall(m, good)
+    assert ocr.calls == 5  # recheck every 2 frames on the good views
+    assert ids[0].state == IdState.LOCKED and ids[0].number == 17
+    assert [e["event"] for e in m.events] == ["new", "locked"]
+
+
+def test_sharpness_lowers_quality_of_blurry_crops():
+    import cv2
+    from identify.crops import sharpness
+    rng = np.random.default_rng(0)
+    crisp = (rng.random((64, 48, 3)) * 255).astype(np.uint8)
+    blurry = cv2.GaussianBlur(crisp, (15, 15), 5)
+    assert sharpness(blurry) < 0.1 * sharpness(crisp)
+    m = mgr(CountingOCR(), good_box_h=150, sharp_ref=0.3)
+    assert m.view_quality(150, blurry) < m.view_quality(150, crisp) == 1.0
+    assert m.view_quality(75, crisp) == 0.5
+
+
+def test_blurry_small_views_alone_never_lock():
+    # full quality on: small flat crops score low on both size and sharpness, so a misread
+    # from them never gathers enough weight to lock, however many times it repeats
+    ocr = CountingOCR()
+    m = mgr(ocr, recheck_every=0, good_box_h=150, sharp_ref=0.3)
+    ids = run_tall(m, [[(1, 100, 11, 60)]] * 12)
+    assert ids[0].state == IdState.UNKNOWN and ocr.calls == 12
+
+
+def test_sharpness_ignores_contrast():
+    from identify.crops import sharpness
+    rng = np.random.default_rng(1)
+    base = rng.random((64, 48))
+    dark = (40 + 30 * base).astype(np.uint8)
+    bright = (40 + 200 * base).astype(np.uint8)
+    assert abs(sharpness(dark) - sharpness(bright)) < 0.1 * sharpness(bright)
+
+
+# ---------------------------------------------------------------- class check
+
+def scene_cls(players):
+    """players: list of (track_id, x, number, cls)."""
+    frame, tracks = scene([(tid, x, num) for tid, x, num, _ in players])
+    tracks[:, 6] = [c for *_, c in players]
+    return frame, tracks
+
+
+def run_cls(m, seq):
+    out = None
+    for f, players in enumerate(seq, start=1):
+        frame, tracks = scene_cls(players)
+        out = m.step(f, frame, tracks)
+    return out
+
+
+REF = 2
+
+
+def test_class_check_never_reads_referees():
+    ocr = CountingOCR()
+    m = mgr(ocr, skip_classes=(REF,))
+    ids = run_cls(m, [[(1, 100, 17, 0), (2, 600, 10, REF)]] * 10)
+    by_tid = {i.track_id: i for i in ids}
+    assert by_tid[1].state == IdState.LOCKED and by_tid[1].number == 17
+    assert by_tid[2].state == IdState.SKIPPED and by_tid[2].number is None and by_tid[2].label == ""
+    assert ocr.calls == 3  # only the player's 3 reads
+    assert m.summary()["players"] == {"#17": [1]}
+    assert m.summary()["per_track"][2]["cls"] == REF
+
+
+def test_class_check_off_reads_everyone():
+    ocr = CountingOCR()
+    ids = run_cls(mgr(ocr), [[(1, 100, 17, 0), (2, 600, 10, REF)]] * 10)
+    assert {i.track_id: i.number for i in ids} == {1: 17, 2: 10}
+
+
+def test_class_check_uses_majority_class():
+    # a player box misclassified as referee for 2 frames stays a player; a track that is mostly
+    # referee is skipped even if a few frames say player, and loses any number it had
+    ocr = CountingOCR()
+    m = mgr(ocr, skip_classes=(REF,))
+    seq = [[(1, 100, 17, 0)]] * 3 + [[(1, 100, 17, REF)]] * 2 + [[(1, 100, 17, 0)]] * 2
+    ids = run_cls(m, seq)
+    assert ids[0].state == IdState.LOCKED and ids[0].number == 17
+
+    m2 = mgr(CountingOCR(), skip_classes=(REF,))
+    seq2 = [[(1, 100, 17, 0)]] * 3 + [[(1, 100, 17, REF)]] * 8
+    ids2 = run_cls(m2, seq2)
+    assert ids2[0].state == IdState.SKIPPED and ids2[0].number is None
+    assert [e["event"] for e in m2.events] == ["new", "locked", "skipped"]
+
+
+def test_skip_class_ids_resolves_names_and_ignores_missing(capsys):
+    from track.harness import skip_class_ids
+    names = {0: "player", 1: "goalie", 2: "referee"}
+    assert skip_class_ids("referee", names) == (2,)
+    assert skip_class_ids("Referee, 1", names) == (1, 2)
+    assert skip_class_ids(None, names) == ()
+    assert skip_class_ids("referee", {0: "person", 32: "sports ball"}) == ()
+    assert "no class 'referee'" in capsys.readouterr().out

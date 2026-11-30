@@ -3,14 +3,25 @@
 ::
 
     UNKNOWN --enough agreeing reads--> LOCKED --suspicion trigger--> VERIFY
-       ^                                  ^                          |
-       |                                  +--prior re-read (cheap)---+
-       |                                  +--different number read---+  (reassigned)
+       ^                                ^ ^ |                        |
+       |                                | | +--recheck: a better-    |
+       |                                | |    attested number wins  |  (reassigned)
+       |                                | +--prior re-read (cheap)---+
+       |                                +----different number read---+  (reassigned)
      new track id (incl. after leaving the frame long enough to be dropped by the tracker)
 
 * UNKNOWN / VERIFY tracks get OCR on "clean" crops (big enough, not overlapping anyone),
   at most once every ``ocr_every`` processed frames per track.
-* LOCKED tracks get no OCR at all.
+* Every read is weighted by OCR confidence x a view-quality score (box height x crop sharpness),
+  so one big, sharp view of the back outweighs several small or blurry side views. Locking needs
+  ``lock_reads`` reads of the leader *and* ``lock_weight`` of summed weight.
+* LOCKED tracks are re-read every ``recheck_every`` frames, only on good views (quality >=
+  ``recheck_quality``), and their votes keep accumulating. When another number outweighs the
+  locked one and clears the lock bar, the track is reassigned to it: this fixes early misreads
+  from side views once the number turns toward the camera. ``recheck_every=0`` turns it off.
+* Class check: a track whose majority detector class over its frames is in ``skip_classes``
+  (e.g. referee) goes to SKIPPED: no OCR and no team-color sampling. If its majority class later
+  changes to one that is not skipped, it goes back to UNKNOWN.
 * Suspicion triggers (LOCKED -> VERIFY; votes are reset in any state):
     - ``reentered``: tracker re-associated a LOST track by motion alone
     - ``low_score_match`` / ``weak_match``: tracker matched it with a low-confidence detection
@@ -34,7 +45,7 @@ from typing import Mapping, Optional
 
 import numpy as np
 
-from identify.crops import jersey_color, torso_crop
+from identify.crops import jersey_color, sharpness, torso_crop
 from identify.ocr import OCRBackend, OCRRead
 from identify.roster import Roster
 from identify.team import TeamAssigner
@@ -46,6 +57,7 @@ class IdState(str, Enum):
     UNKNOWN = "unknown"
     LOCKED = "locked"
     VERIFY = "verify"
+    SKIPPED = "skipped"            # class check: e.g. a referee, never read
 
 
 @dataclass
@@ -59,6 +71,12 @@ class IdentityConfig:
     lock_reads: int = 3            # reads of the top number needed to lock from scratch
     lock_share: float = 0.7        # top number's share of the vote weight needed to lock
     verify_reads: int = 2          # reads of the prior number needed to re-lock in VERIFY
+    lock_weight: float = 1.5       # summed vote weight (conf x quality) the leader needs to lock
+    good_box_h: float = 150.0      # px; boxes at least this tall get full size quality
+    sharp_ref: float = 0.3         # crop sharpness (crops.sharpness) that counts as fully sharp; ~median on LiveBarn 4K; 0 = ignore
+    recheck_every: int = 30        # processed frames between re-reads of a LOCKED track; 0 = never
+    recheck_quality: float = 0.6   # re-read a LOCKED track only on views at least this good
+    skip_classes: tuple[int, ...] = ()  # detector class ids never read (e.g. referee); () = no class check
 
 
 @dataclass
@@ -72,6 +90,13 @@ class TrackIdentity:
     contested: bool = False
     last_ocr_t: int = -(10**9)
     ocr_reads: int = 0
+    rechecks: int = 0              # OCR reads made while LOCKED
+    cls_n: dict[int, int] = field(default_factory=lambda: defaultdict(int))  # detector class votes
+
+    @property
+    def cls(self) -> Optional[int]:
+        """Majority detector class over the frames seen so far."""
+        return max(self.cls_n, key=self.cls_n.get) if self.cls_n else None
     vote_w: dict[int, float] = field(default_factory=lambda: defaultdict(float))
     vote_n: dict[int, int] = field(default_factory=lambda: defaultdict(int))
 
@@ -84,11 +109,14 @@ class TrackIdentity:
         if not self.vote_w:
             return None, 0, 0.0
         n = max(self.vote_w, key=self.vote_w.get)
-        return n, self.vote_n[n], self.vote_w[n] / sum(self.vote_w.values())
+        total = sum(self.vote_w.values())  # 0 when every read so far had zero view quality
+        return n, self.vote_n[n], (self.vote_w[n] / total if total > 0 else 0.0)
 
     @property
     def label(self) -> str:
         team = self.team or ""
+        if self.state == IdState.SKIPPED:
+            return ""
         if self.state == IdState.LOCKED:
             return f"#{self.number}{team}"
         if self.state == IdState.VERIFY and self.number is not None:
@@ -130,29 +158,58 @@ class IdentityManager:
             ident.reason = reason
             self._log(ident, "verify", reason)
 
-    def _lock(self, ident: TrackIdentity, number: int, share: float) -> None:
+    def _lock(self, ident: TrackIdentity, number: int, share: float, why: str = "") -> None:
         prev_state, prev = ident.state, ident.number
         ident.state, ident.number, ident.reason = IdState.LOCKED, number, ""
         ident.conf = share * ident.vote_w[number] / max(ident.vote_n[number], 1)
         if prev_state == IdState.VERIFY and prev == number:
             self._log(ident, "confirmed")
-        elif prev_state == IdState.VERIFY and prev is not None:
-            self._log(ident, "reassigned", f"was #{prev}")
+        elif prev_state in (IdState.VERIFY, IdState.LOCKED) and prev is not None:
+            self._log(ident, "reassigned", f"was #{prev}" + (f" ({why})" if why else ""))
         else:
             self._log(ident, "locked")
 
-    def _apply_read(self, ident: TrackIdentity, read: OCRRead) -> None:
+    def _class_check(self, ident: TrackIdentity, cls: int) -> None:
+        """Move a track in or out of SKIPPED as its majority detector class changes."""
+        ident.cls_n[cls] += 1
+        skip = ident.cls in self.cfg.skip_classes
+        if skip and ident.state != IdState.SKIPPED:
+            ident.state, ident.number, ident.conf, ident.reason = IdState.SKIPPED, None, 0.0, ""
+            ident.reset_votes()
+            if self.teams is not None:
+                self.teams.forget(ident.track_id)
+            self._log(ident, "skipped", f"class {ident.cls}")
+        elif not skip and ident.state == IdState.SKIPPED:
+            ident.state = IdState.UNKNOWN
+            self._log(ident, "unskipped", f"class {ident.cls}")
+
+    def view_quality(self, box_h: float, crop: np.ndarray) -> float:
+        """0-1 score for how readable this view should be: box height x crop sharpness."""
+        cfg = self.cfg
+        size_q = min(1.0, box_h / cfg.good_box_h) if cfg.good_box_h > 0 else 1.0
+        sharp_q = min(1.0, sharpness(crop) / cfg.sharp_ref) if cfg.sharp_ref > 0 else 1.0
+        return size_q * sharp_q
+
+    def _apply_read(self, ident: TrackIdentity, read: OCRRead, quality: float = 1.0) -> None:
+        cfg = self.cfg
         n = read.number
-        if n is None or read.conf < self.cfg.min_read_conf or not self.roster.allows(n):
+        if n is None or read.conf < cfg.min_read_conf or not self.roster.allows(n):
             return
-        ident.vote_w[n] += read.conf
+        ident.vote_w[n] += read.conf * quality
         ident.vote_n[n] += 1
         top, n_top, share = ident.top()
-        if share < self.cfg.lock_share:
+        if ident.state == IdState.LOCKED:
+            # recheck: another number takes over once it outweighs the locked one and would have
+            # locked on its own (share is not required: early misreads still hold weight)
+            if (top != ident.number and n_top >= cfg.lock_reads and ident.vote_w[top] >= cfg.lock_weight
+                    and ident.vote_w[top] > ident.vote_w.get(ident.number, 0.0)):
+                self._lock(ident, top, share, "recheck")
             return
-        if ident.state == IdState.VERIFY and top == ident.number and n_top >= self.cfg.verify_reads:
+        if share < cfg.lock_share:
+            return
+        if ident.state == IdState.VERIFY and top == ident.number and n_top >= cfg.verify_reads:
             self._lock(ident, top, share)
-        elif n_top >= self.cfg.lock_reads:
+        elif n_top >= cfg.lock_reads and ident.vote_w[top] >= cfg.lock_weight:
             self._lock(ident, top, share)
 
     # ------------------------------------------------------------------ main
@@ -199,12 +256,15 @@ class IdentityManager:
             if ident.contested and not contested:
                 self._suspect(ident, "crossed")
             ident.contested = contested
+            if cfg.skip_classes:
+                self._class_check(ident, int(tracks[k, 6]))
             idents.append(ident)
 
         # 2) pick clean, readable boxes
         heights = tracks[:, 3] - tracks[:, 1]
         clean = [k for k, ident in enumerate(idents)
-                 if not ident.contested and max_iou[k] <= cfg.clean_iou and heights[k] >= cfg.min_box_h]
+                 if ident.state != IdState.SKIPPED and not ident.contested
+                 and max_iou[k] <= cfg.clean_iou and heights[k] >= cfg.min_box_h]
 
         if self.teams is not None:  # color is cheap (a median); tracks with a locked team skip it
             wants = getattr(self.teams, "wants_color", lambda _tid: True)
@@ -212,21 +272,31 @@ class IdentityManager:
                 if wants(tids[k]):
                     self.teams.observe(tids[k], jersey_color(frame, tracks[k]))
 
-        # 3) OCR only where the number is still in doubt
-        todo, crops = [], []
+        # 3) OCR where the number is in doubt, plus occasional rechecks of locked tracks on good views
+        todo, crops, quals = [], [], []
         for k in clean:
             ident = idents[k]
-            if ident.state == IdState.LOCKED or self.t - ident.last_ocr_t < cfg.ocr_every:
+            if ident.state == IdState.LOCKED:
+                if cfg.recheck_every <= 0 or self.t - ident.last_ocr_t < cfg.recheck_every:
+                    continue
+            elif self.t - ident.last_ocr_t < cfg.ocr_every:
                 continue
             crop = torso_crop(frame, tracks[k])
-            if crop is not None:
-                todo.append(ident)
-                crops.append(crop)
+            if crop is None:
+                continue
+            q = self.view_quality(float(heights[k]), crop)
+            if ident.state == IdState.LOCKED and q < cfg.recheck_quality:
+                continue  # wait for a good view; the next good one is read right away
+            todo.append(ident)
+            crops.append(crop)
+            quals.append(q)
         if crops:
-            for ident, read in zip(todo, self.ocr.read(crops)):
+            for ident, read, q in zip(todo, self.ocr.read(crops), quals):
                 ident.last_ocr_t = self.t
                 ident.ocr_reads += 1
-                self._apply_read(ident, read)
+                if ident.state == IdState.LOCKED:
+                    ident.rechecks += 1
+                self._apply_read(ident, read, q)
             self.ocr_crops += len(crops)
 
         # 4) team labels
@@ -267,8 +337,9 @@ class IdentityManager:
             "ocr_crops": self.ocr_crops,
             "players": {k: sorted(v) for k, v in sorted(players.items())},
             "per_track": {
-                tid: {"state": i.state.value, "number": i.number, "team": i.team,
-                      "conf": round(i.conf, 3), "ocr_reads": i.ocr_reads}
+                tid: {"state": i.state.value, "number": i.number, "team": i.team, "cls": i.cls,
+                      "conf": round(i.conf, 3), "ocr_reads": i.ocr_reads,
+                      "rechecks": i.rechecks}
                 for tid, i in sorted(self.ids.items())
             },
         }
