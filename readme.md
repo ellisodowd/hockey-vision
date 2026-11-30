@@ -88,6 +88,19 @@ An AI agent can do the first pass through the same labeler: no API key, it uses 
 
 The tools: `get_labeling_instructions`, `set_team_jerseys`, `list_frames_to_label`, `view_frame` (numbered boxes), `view_player_crops` (zoomed crops for reading numbers), `submit_frame_labels`, `labeling_progress`. The agent can never change a box a person edited or a frame a person marked done.
 
+### Jersey-number crops for OCR (`/ocr`)
+
+The labeled frames also train the jersey-number reader. A number labeled on one frame belongs to that player for as long as the tracker follows them, so **Numbers** (top bar) → **Generate crops** tracks every labeled player for ±2 s around each *done* frame and saves a torso crop every 0.5 s, with the labeled number as the suggestion. That's about 80 crops per frame, including views where a number hidden on the sampled frame becomes readable.
+
+Review them on the same page, one player at a time. Only mark what's readable *in that crop*:
+
+- <kbd>Enter</kbd>: accept the suggestion.
+- Type the digits to correct it.
+- <kbd>U</kbd>: unreadable, or the tracker jumped to a different player.
+- <kbd>Shift</kbd>+<kbd>Enter</kbd> or <kbd>Shift</kbd>+<kbd>U</kbd>: apply to the rest of that player's crops.
+
+**Export** writes `datasets/ocr/<split>/*.jpg` and `labels.csv`, split the same way as the detector export. From the command line: `hv-label ocr-crops [--model out/best.pt]` and `hv-label ocr-export --out datasets/ocr`.
+
 **Rules:** box *every* person on the ice, including tiny or half-hidden ones (draw where the full body would be). Don't box the bench, fans, or off-ice staff. Boxes go from helmet to skates, without the stick. Players climbing over the boards during a line change count as on the ice once their skates touch it.
 
 **Splitting work:** each labeler labels different games on their own machine, then one person collects the `data/labeling` folders and merges them with `hv-label export --project a --project b ...`. A frame may only appear in one project.

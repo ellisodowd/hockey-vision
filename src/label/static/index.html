@@ -81,6 +81,7 @@ pre.cmd{white-space:pre-wrap;background:#111316;border:1px solid var(--line);bor
   <button id="fit" title="Fit image (F)">Fit</button>
   <button id="removeFrame" title="Leave this frame out of the dataset, e.g. intermission or a kids game (R). Press again to restore.">Remove frame</button>
   <button id="done" class="primary" title="Mark done and go to next (Enter)">Done ✓</button>
+  <button id="ocrBtn" title="Review jersey-number crops for OCR training" onclick="location.href='/ocr'">Numbers</button>
   <button id="exportBtn" title="Export a training dataset">Export</button>
   <button id="helpBtn" title="How to label">?</button>
 </header>
@@ -594,6 +595,9 @@ window.addEventListener("keydown", e => {
 }, true);
 window.addEventListener("keyup", e => { if(e.key === " ") spaceDown = false; });
 window.addEventListener("resize", () => { resize(); });
+// The header can wrap to a second line (more buttons, "N removed", messages), which shrinks the canvas
+// without a window resize; without this the drawing is stretched and clicks land off the boxes.
+new ResizeObserver(() => resize()).observe(cv);
 window.addEventListener("pagehide", () => { if(cur >= 0 && saveTimer) save(); });
 
 // ------------------------------------------------------------------ dialogs

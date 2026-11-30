@@ -479,3 +479,87 @@ def test_mcp_reports_when_labeler_is_down(monkeypatch):
     monkeypatch.setattr(m, "BASE", "http://127.0.0.1:9")
     with pytest.raises(m.LabelerError, match="isn't running"):
         m.get_labeling_instructions()
+
+
+# ---------------------------------------------------------------- OCR crops
+def square_detect(frame):
+    """Finds the white square of make_video's clip."""
+    ys, xs = np.where(frame[:, :, 0] > 200)
+    ys, xs = ys[ys > 30], xs[ys > 30]
+    if not len(xs):
+        return np.zeros((0, 6), np.float32)
+    return np.array([[xs.min(), ys.min(), xs.max() + 1, ys.max() + 1, 0.95, 0]], np.float32)
+
+
+def _ocr_project(tmp_path):
+    add_video(tmp_path / "proj", make_video(tmp_path / "g.mp4"), "g", n=4, detect=fake_detect, log=lambda s: None)
+    p = load_project(tmp_path / "proj")
+    for fr in p["frames"]:
+        x = (fr["frame"] * 3) % (W - 20)
+        update_frame(p, fr["id"], [box(xyxy=[x, 60, x + 20, 100], number=17)], "done")
+    save_project(tmp_path / "proj", p)
+    return tmp_path / "proj", p
+
+
+def test_ocr_crops_track_labeled_players(tmp_path):
+    from label.ocr import export_ocr, generate_crops, load_ocr, set_label
+
+    proj, p = _ocr_project(tmp_path)
+    r = generate_crops(proj, window_s=1.0, step=2, min_box_h=10, detector_factory=lambda w: square_detect)
+    crops = load_ocr(proj)["crops"]
+    assert r["frames"] == 4 and r["new_crops"] == len(crops) > 4
+    assert {c["suggested"] for c in crops} == {"17"} and {c["team"] for c in crops} == {"home"}
+    lab = [c for c in crops if c["source"] == "label"]
+    assert len(lab) == 4 and all(c["label"] == "17" and c["dt"] == 0 for c in lab)  # labeled box = already reviewed
+    trk = [c for c in crops if c["source"] == "track"]
+    assert trk and all(c["label"] is None and c["dt"] != 0 for c in trk)
+    assert all((proj / "ocr" / "crops" / f"{c['id']}.jpg").exists() for c in crops)
+
+    # re-running skips processed frames and keeps reviews
+    data = load_ocr(proj)
+    set_label(proj, data, trk[0]["id"], "u")
+    assert generate_crops(proj, detector_factory=lambda w: square_detect)["new_crops"] == 0
+    assert {c["id"]: c["label"] for c in load_ocr(proj)["crops"]}[trk[0]["id"]] == "unknown"
+    with pytest.raises(LabelError):
+        set_label(proj, data, trk[0]["id"], "123")
+
+    s = export_ocr(proj, tmp_path / "ocr_ds", val_frac=0.25)
+    rows = list(csv.DictReader((tmp_path / "ocr_ds" / "labels.csv").open()))
+    assert s["crops"] == len(rows) == 5 and {r["split"] for r in rows} == {"train", "val"}
+    assert all((tmp_path / "ocr_ds" / r["path"]).exists() for r in rows)
+    assert export_ocr(proj, tmp_path / "ocr_ds2", include_unknown=False)["crops"] == 4
+
+
+def test_ocr_review_api(tmp_path):
+    from label.server import make_server
+
+    proj, p = _ocr_project(tmp_path)
+    httpd = make_server(proj, port=0, data_dir=tmp_path, root=tmp_path,
+                        ocr_detector_factory=lambda w: square_detect)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def call(method, path, body=None):
+        req = urllib.request.Request(base + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            return r.read() if path == "/ocr" or path.endswith(".jpg") else json.loads(r.read())
+    try:
+        assert b"Jersey numbers" in call("GET", "/ocr")
+        d = call("GET", "/api/ocr")
+        assert d["crops"] == [] and d["frames_waiting"] == 4
+        call("POST", "/api/ocr/generate", {"model": "x.pt", "window_s": 1, "step": 2})
+        for _ in range(100):
+            d = call("GET", "/api/ocr")
+            if d["job"]["state"] != "running":
+                break
+            import time; time.sleep(0.1)
+        assert d["job"]["state"] == "done", d["job"]
+        todo = [c for c in d["crops"] if c["label"] is None]
+        r = call("PUT", f"/api/ocr/{todo[0]['id']}", {"label": "17"})
+        assert r["crop"]["label"] == "17" and r["summary"]["reviewed"] == 5
+        assert call("GET", f"/ocr/img/{todo[0]['id']}.jpg")[:2] == b"\xff\xd8"
+        e = call("POST", "/api/ocr/export", {"out": "datasets/ocr"})
+        assert e["crops"] == 5 and (tmp_path / "datasets" / "ocr" / "labels.csv").exists()
+    finally:
+        httpd.shutdown()
