@@ -19,6 +19,15 @@ AI-agent routes (used by the MCP bridge, label/mcp_server.py)::
     GET  /api/ai/frames/<id>/crops.jpg?ids=  zoomed crops of boxes, for reading jersey numbers
     POST /api/ai/frames/<id>/labels          {"labels": [...], "model", "notes"} -> applied labels
     POST /api/export             {"out", "test_games", "val_games", "val_frac"} -> export summary
+
+OCR crops (label/ocr.py; the review page is /ocr)::
+
+    GET  /ocr                    the crop review page (static/ocr.html)
+    GET  /api/ocr                crops (grouped by player), review summary, generation job state
+    POST /api/ocr/generate       {"model", "window_s", "step"} -> starts tracking crops in the background
+    PUT  /api/ocr/<crop_id>      {"label": "17" | "unknown" | null}
+    POST /api/ocr/export         {"out", "test_games", "val_games", "val_frac", "include_unknown"}
+    GET  /ocr/img/<crop_id>.jpg  one crop
     GET  /img/<frame_id>.jpg     a sampled frame
     GET  /video/<game>           the game video, with HTTP Range support so the page can seek
     PUT  /api/frames/<frame_id>  {"boxes": [...], "status": "todo" | "done"} -> saved frame
@@ -81,6 +90,7 @@ class LabelApp:
         data_dir: str | Path = "data",
         root: str | Path = ".",
         detector_factory: Callable[[int], Any] = _default_detector_factory,
+        ocr_detector_factory: Optional[Callable[[int], Any]] = None,
     ) -> None:
         self.dir = Path(project_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -97,6 +107,10 @@ class LabelApp:
         from label.ai import AgentAPI
 
         self.ai = AgentAPI(self)
+        self.ocr_detector_factory = ocr_detector_factory
+        self.ocr_lock = threading.Lock()
+        self.ocr_job: dict[str, Any] = {"state": "idle", "done": 0, "total": 0, "message": ""}
+        self._ocr: Optional[dict[str, Any]] = None
 
     # ------------------------------------------------------------------ project
     def public_project(self) -> dict[str, Any]:
@@ -209,6 +223,94 @@ class LabelApp:
                 traceback.print_exc()
                 job.state, job.message = "error", f"{type(e).__name__}: {e}"
 
+    # ------------------------------------------------------------------ OCR crops
+    def ocr_data(self) -> dict[str, Any]:
+        from label.ocr import load_ocr
+
+        if self._ocr is None:
+            self._ocr = load_ocr(self.dir)
+        return self._ocr
+
+    def ocr_default_model(self) -> str:
+        best = self.root / "out" / "best.pt"
+        return str(best.relative_to(self.root)) if best.exists() else "yolo26n.pt"
+
+    def ocr_public(self) -> dict[str, Any]:
+        from label.ocr import sorted_crops, summary
+
+        with self.ocr_lock:
+            d = self.ocr_data()
+            pending = sum(1 for f in self.project["frames"] if f["status"] == "done"
+                          and f["id"] not in set(d.get("done_frames", [])))
+            return {"crops": sorted_crops(d), "summary": summary(d), "job": dict(self.ocr_job),
+                    "frames_waiting": pending, "default_model": self.ocr_default_model(),
+                    "games": sorted(self.project["videos"])}
+
+    def ocr_set_label(self, crop_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        from label.ocr import set_label, summary
+
+        if self.ocr_job["state"] == "running":
+            raise LabelError("crops are being generated; wait for it to finish before reviewing")
+        with self.ocr_lock:
+            c = set_label(self.dir, self.ocr_data(), crop_id, body.get("label"))
+            return {"crop": c, "summary": summary(self.ocr_data())}
+
+    def ocr_generate(self, body: dict[str, Any]) -> dict[str, Any]:
+        from label.ocr import generate_crops
+
+        if self.ocr_job["state"] == "running":
+            raise LabelError("already generating crops")
+        model = str(body.get("model") or self.ocr_default_model())
+        if model.endswith(".pt") and "/" in model and not (self.root / model).exists() and not Path(model).exists():
+            raise LabelError(f"model {model} not found")
+        try:
+            window_s = float(body.get("window_s", 2.0)); step = int(body.get("step", 15))
+        except (TypeError, ValueError):
+            raise LabelError("window_s and step must be numbers")
+        if not (0 < window_s <= 10 and 1 <= step <= 60):
+            raise LabelError("window_s must be in (0, 10] and step in [1, 60]")
+        with self.lock:
+            save_project(self.dir, self.project)
+        job = self.ocr_job = {"state": "running", "done": 0, "total": 0, "message": "loading the detector…"}
+
+        def prog(i, n, fid):
+            job.update(done=i, total=n, message=f"tracking around {fid}" if fid else "")
+
+        def run():
+            try:
+                path = str(self.root / model) if (self.root / model).exists() else model
+                r = generate_crops(self.dir, model=path, window_s=window_s, step=step,
+                                   detector_factory=self.ocr_detector_factory, progress=prog)
+                with self.ocr_lock:
+                    self._ocr = None  # reload what the generator wrote
+                job.update(state="done", message=f"Added {r['new_crops']} crops from {r['frames']} frames.")
+            except LabelError as e:
+                job.update(state="error", message=str(e))
+            except Exception as e:
+                traceback.print_exc()
+                job.update(state="error", message=f"{type(e).__name__}: {e}")
+
+        threading.Thread(target=run, daemon=True).start()
+        return dict(job)
+
+    def ocr_export(self, body: dict[str, Any]) -> dict[str, Any]:
+        from label.ocr import export_ocr
+
+        out = (self.root / str(body.get("out") or "datasets/ocr")).resolve()
+        if out != self.root and self.root not in out.parents:
+            raise LabelError("export folder must be inside the repository")
+        if out in (self.root, self.dir.resolve(), self.data_dir):
+            raise LabelError("pick a dedicated export folder, e.g. datasets/ocr")
+        with self.ocr_lock:
+            s = export_ocr(self.dir, out, test_games=body.get("test_games") or [],
+                           val_games=body.get("val_games") or [], val_frac=float(body.get("val_frac", 0.15)),
+                           include_unknown=bool(body.get("include_unknown", True)))
+        try:
+            s["out_rel"] = str(out.relative_to(self.root))
+        except ValueError:
+            s["out_rel"] = str(out)
+        return s
+
     # ------------------------------------------------------------------ export
     def export(self, body: dict[str, Any]) -> dict[str, Any]:
         from label.export import check_dataset, export_dataset
@@ -309,6 +411,13 @@ def make_handler(app: LabelApp):
             path = unquote(self.path.split("?", 1)[0])
             if path in ("/", "/index.html"):
                 return self._file(STATIC / "index.html", "text/html; charset=utf-8")
+            if path in ("/ocr", "/ocr.html"):
+                return self._file(STATIC / "ocr.html", "text/html; charset=utf-8")
+            if path == "/api/ocr":
+                return self._json(app.ocr_public())
+            m = re.fullmatch(rf"/ocr/img/{_ID}\.jpg", path)
+            if m:
+                return self._file(app.dir / "ocr" / "crops" / f"{m.group(1)}.jpg", "image/jpeg")
             if path == "/api/project":
                 with app.lock:
                     return self._json(app.public_project())
@@ -341,6 +450,10 @@ def make_handler(app: LabelApp):
                     return self._json(app.start_add_game(self._body()).public(), 202)
                 if path == "/api/export":
                     return self._json(app.export(self._body()))
+                if path == "/api/ocr/generate":
+                    return self._json(app.ocr_generate(self._body()), 202)
+                if path == "/api/ocr/export":
+                    return self._json(app.ocr_export(self._body()))
                 if path == "/api/ai/settings":
                     return self._json(app.ai.set_settings(self._body()))
                 m = re.fullmatch(rf"/api/ai/frames/{_ID}/labels", path)
@@ -381,6 +494,12 @@ def make_handler(app: LabelApp):
             self._error(404, "not found")
 
         def do_PUT(self):
+            m = re.fullmatch(rf"/api/ocr/{_ID}", unquote(self.path))
+            if m:
+                try:
+                    return self._json(app.ocr_set_label(m.group(1), self._body()))
+                except (LabelError, json.JSONDecodeError) as e:
+                    return self._error(400, str(e))
             m = re.fullmatch(rf"/api/frames/{_ID}", unquote(self.path))
             if not m:
                 return self._error(404, "not found")

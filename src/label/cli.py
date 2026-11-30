@@ -7,6 +7,8 @@ label, and export. The subcommands below do the same things from the command lin
     hv-label serve  --project data/labeling            # open http://127.0.0.1:8765
     hv-label status --project data/labeling
     hv-label export --project data/labeling --out datasets/hockey --test-game ucla_1114
+    hv-label ocr-crops                                  # jersey crops for OCR, reviewed at /ocr
+    hv-label ocr-export --out datasets/ocr
 """
 from __future__ import annotations
 
@@ -118,6 +120,61 @@ def status(project: Path = typer.Option(DEFAULT_PROJECT, "--project")) -> None:
     if a["boxes"]:
         pct = lambda v: "n/a" if v is None else f"{v:.0%}"  # noqa: E731
         typer.echo(f"Reviewed AI boxes: {a['boxes']}; kept class {pct(a['cls'])}, team {pct(a['team'])}, number {pct(a['number'])}")
+
+
+@app.command("ocr-crops")
+def ocr_crops(
+    project: Path = typer.Option(DEFAULT_PROJECT, "--project"),
+    model: str = typer.Option("", "--model", help="Detector for tracking. Default: out/best.pt if it exists, else yolo26n.pt."),
+    window: float = typer.Option(2.0, "--window", help="Seconds tracked before and after each labeled frame."),
+    step: int = typer.Option(15, "--step", help="Save a crop every N video frames (15 = every 0.5 s at 30 fps)."),
+    game: list[str] = typer.Option([], "--game", help="Only these games (repeatable)."),
+    redo: bool = typer.Option(False, "--redo", help="Re-process frames that already have crops."),
+) -> None:
+    """Track each labeled player around their done frame and save torso crops for OCR review (page: /ocr)."""
+    from tqdm import tqdm
+
+    from label.ocr import generate_crops
+
+    if not model:
+        model = "out/best.pt" if Path("out/best.pt").exists() else "yolo26n.pt"
+    bar = tqdm(unit="frame")
+
+    def prog(i, n, fid):
+        bar.total = n
+        bar.n = i
+        bar.refresh()
+
+    try:
+        r = generate_crops(project, model=model, window_s=window, step=step, games=game or None,
+                           redo=redo, progress=prog)
+    except LabelError as e:
+        _fail(str(e))
+    bar.close()
+    typer.echo(f"{r['new_crops']} new crops from {r['frames']} frames; {r['crops']} crops total, "
+               f"{r['reviewed']} reviewed. Review them at /ocr in the labeler.")
+
+
+@app.command("ocr-export")
+def ocr_export(
+    project: Path = typer.Option(DEFAULT_PROJECT, "--project"),
+    out: Path = typer.Option(Path("datasets/ocr"), "--out"),
+    test_game: list[str] = typer.Option([], "--test-game"),
+    val_game: list[str] = typer.Option([], "--val-game"),
+    val_frac: float = typer.Option(0.15, "--val-frac"),
+    include_unknown: bool = typer.Option(True, "--include-unknown/--readable-only"),
+) -> None:
+    """Write reviewed crops to <out>/<split>/ with labels.csv (path,label,...)."""
+    from label.ocr import export_ocr
+
+    try:
+        s = export_ocr(project, out, test_games=test_game, val_games=val_game, val_frac=val_frac,
+                       include_unknown=include_unknown)
+    except LabelError as e:
+        _fail(str(e))
+    for split, c in s["splits"].items():
+        typer.echo(f"  {split}: {c['crops']} crops ({c['readable']} readable)")
+    typer.echo(f"wrote {out}/labels.csv")
 
 
 @app.command("mcp-config")

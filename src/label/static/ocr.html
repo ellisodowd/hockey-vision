@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jersey Number Review</title>
+<style>
+:root{--bg:#14161a;--panel:#1d2026;--line:#2f333b;--fg:#e7e7e7;--muted:#9aa2ad;--accent:#5aa0f0;
+  --home:#4c9bff;--away:#ff9f43;--none:#b8b8b8;--bad:#ff6b6b;--ok:#5ad19a;--warn:#f3c969}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif}
+header{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line)}
+header .sp{flex:1}
+a{color:var(--accent)}
+button,select,input{font:inherit;color:var(--fg);background:#262a31;border:1px solid var(--line);border-radius:6px;padding:4px 9px}
+button{cursor:pointer}button:hover{border-color:var(--accent)}
+button.primary{background:var(--ok);border-color:var(--ok);color:#06140d;font-weight:600}
+button:disabled{opacity:.4;cursor:default}
+.muted{color:var(--muted)}
+#msg{font-size:13px;min-height:18px}#msg.err{color:var(--bad)}#msg.ok{color:var(--ok)}
+main{padding:12px 12px 80px}
+.group{margin:0 0 14px;padding:8px;border:1px solid var(--line);border-radius:8px;background:#181a1f}
+.group.cur{border-color:var(--accent)}
+.ghead{display:flex;gap:10px;align-items:baseline;margin:0 0 6px;font-size:13px}
+.ghead b{font-size:15px}
+.team-home{color:var(--home)}.team-away{color:var(--away)}.team-none{color:var(--none)}
+.cards{display:flex;flex-wrap:wrap;gap:6px}
+.card{width:118px;border:2px solid transparent;border-radius:6px;background:#0d0e11;cursor:pointer;position:relative}
+.card img{display:block;width:100%;height:110px;object-fit:contain;background:#000;border-radius:4px 4px 0 0}
+.card .cap{display:flex;justify-content:space-between;padding:2px 5px;font-size:12px}
+.card .lab{font-weight:700}
+.card.sel{border-color:var(--accent)}
+.card.r-ok{background:#12291e}.card.r-ok .lab{color:var(--ok)}
+.card.r-fix{background:#2b2512}.card.r-fix .lab{color:var(--warn)}
+.card.r-unk{background:#221b1d;opacity:.75}.card.r-unk .lab{color:var(--bad)}
+.card .src{position:absolute;top:3px;left:3px;font-size:10px;background:#000b;padding:0 4px;border-radius:3px}
+.card .typing{position:absolute;inset:0 0 auto 0;height:110px;display:flex;align-items:center;justify-content:center;font-size:42px;font-weight:800;background:#000a;color:#fff}
+#empty{max-width:640px;margin:40px auto;line-height:1.6}
+dialog{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:10px;max-width:560px;width:calc(100% - 32px)}
+dialog::backdrop{background:#000a}
+dialog h2{margin:0 0 8px;font-size:18px}
+dialog .row{display:flex;gap:8px;align-items:center;margin:8px 0;flex-wrap:wrap}
+dialog .row label{min-width:120px;color:var(--muted)}
+kbd{background:#262a31;border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:12px}
+.keys{font-size:13px;color:var(--muted);line-height:1.9}
+progress{width:100%}
+</style>
+</head>
+<body>
+<header>
+  <a href="/">← Frames</a>
+  <b>Jersey numbers</b>
+  <span id="sum" class="muted"></span>
+  <select id="filter">
+    <option value="todo">To review</option>
+    <option value="all">All</option>
+    <option value="readable">Readable</option>
+    <option value="unknown">Unreadable</option>
+    <option value="fixed">Corrected</option>
+  </select>
+  <select id="game"><option value="">All games</option></select>
+  <span class="sp"></span>
+  <span id="msg"></span>
+  <button id="genBtn">Generate crops</button>
+  <button id="expBtn">Export</button>
+  <button id="helpBtn" title="How this works">?</button>
+</header>
+<main id="main"></main>
+
+<dialog id="genDlg">
+  <h2>Generate crops from labeled frames</h2>
+  <p class="muted">For every <b>done</b> frame, each labeled player is tracked for a few seconds before and after, and a torso crop is saved every few video frames with the number you labeled as the suggestion. Frames already processed are skipped, and your reviews are kept.</p>
+  <p id="genWaiting"></p>
+  <div class="row"><label>Detector</label><input id="gModel" style="flex:1"></div>
+  <div class="row"><label>Seconds each side</label><input id="gWin" type="number" min="0.5" max="10" step="0.5" value="2" style="width:80px"></div>
+  <div class="row"><label>Crop every N frames</label><input id="gStep" type="number" min="1" max="60" value="15" style="width:80px"></div>
+  <div id="genProg" style="display:none"><progress id="gBar" value="0" max="1"></progress><div id="gMsg" class="muted"></div></div>
+  <div class="row" style="justify-content:flex-end"><button id="gClose">Close</button><button id="gGo" class="primary">Generate</button></div>
+</dialog>
+
+<dialog id="expDlg">
+  <h2>Export OCR dataset</h2>
+  <p class="muted">Writes every reviewed crop to <code>&lt;folder&gt;/&lt;split&gt;/</code> with a <code>labels.csv</code>. Splits follow the source frames, using the same rule as the detector export.</p>
+  <div class="row"><label>Folder</label><input id="eOut" value="datasets/ocr" style="flex:1"></div>
+  <div class="row"><label>Test games</label><span id="eTest"></span></div>
+  <div class="row"><label></label><label style="min-width:0;color:var(--fg)"><input type="checkbox" id="eUnk" checked> include unreadable crops (teaches the reader to say "can't tell")</label></div>
+  <div id="eRes" class="muted"></div>
+  <div class="row" style="justify-content:flex-end"><button id="eClose">Close</button><button id="eGo" class="primary">Export</button></div>
+</dialog>
+
+<dialog id="helpDlg">
+  <h2>Reviewing jersey-number crops</h2>
+  <p>Each box is one labeled player, followed by the tracker for a few seconds. The number you labeled is the <b>suggestion</b>. For each crop, say what is <b>actually readable in that crop</b>:</p>
+  <div class="keys">
+    <kbd>Enter</kbd> accept the suggestion · type <kbd>0</kbd>–<kbd>9</kbd> to correct (two digits save on their own; one digit + <kbd>Enter</kbd>)<br>
+    <kbd>U</kbd> unreadable (back turned, blurred, hidden, or a different player) · <kbd>Backspace</kbd> clear the review<br>
+    <kbd>Shift</kbd>+<kbd>Enter</kbd> accept the suggestion for every unreviewed crop of this player · <kbd>Shift</kbd>+<kbd>U</kbd> mark the rest unreadable<br>
+    <kbd>←</kbd><kbd>→</kbd> crops · <kbd>↑</kbd><kbd>↓</kbd> players
+  </div>
+  <p class="muted">Only mark a number if you can read it in the crop itself. If the tracker jumped to a different player, mark it unreadable (or type that player's number if it's clearly legible). Crops tagged <b>label</b> are the box you labeled on the sampled frame.</p>
+  <div class="row" style="justify-content:flex-end"><button id="hClose">Got it</button></div>
+</dialog>
+
+<script>
+const $ = s => document.querySelector(s);
+let D = null, groups = [], gi = 0, ci = 0, typed = "", saving = Promise.resolve();
+const msg = (t, k="") => { const m = $("#msg"); m.textContent = t; m.className = k; };
+async function api(method, url, body){
+  const r = await fetch(url, {method, headers:{"Content-Type":"application/json"}, body: body ? JSON.stringify(body) : undefined});
+  const j = await r.json().catch(() => ({}));
+  if(!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+const fmt = t => { const m = Math.floor(t/60), s = Math.floor(t%60); return `${m}:${String(s).padStart(2,"0")}`; };
+const state = c => c.label == null ? "" : c.label === "unknown" ? "r-unk" : c.label === c.suggested ? "r-ok" : "r-fix";
+
+async function load(keepPos){
+  D = await api("GET", "/api/ocr");
+  const g = $("#game"); const cur = g.value;
+  g.innerHTML = '<option value="">All games</option>' + D.games.map(x => `<option>${x}</option>`).join("");
+  g.value = cur;
+  build(keepPos); summary(); job();
+}
+function summary(){
+  const s = D.summary;
+  $("#sum").textContent = s.crops ? `${s.reviewed}/${s.crops} reviewed · ${s.readable} readable` +
+    (s.suggestion_kept != null ? ` · ${Math.round(s.suggestion_kept*100)}% kept suggestion` : "") : "";
+}
+function build(keepPos){
+  const f = $("#filter").value, game = $("#game").value;
+  const keep = c => (!game || c.video === game) && (
+    f === "all" || (f === "todo" && c.label == null) || (f === "readable" && c.label && c.label !== "unknown") ||
+    (f === "unknown" && c.label === "unknown") || (f === "fixed" && c.label && c.label !== "unknown" && c.label !== c.suggested));
+  const by = new Map();
+  for(const c of D.crops){ if(!keep(c)) continue; const k = c.frame_id + "|" + c.box_id; if(!by.has(k)) by.set(k, []); by.get(k).push(c); }
+  groups = [...by.values()];
+  if(!keepPos){ gi = 0; ci = 0; }
+  gi = Math.min(gi, Math.max(0, groups.length - 1)); ci = Math.min(ci, Math.max(0, (groups[gi]||[]).length - 1));
+  render();
+}
+function render(){
+  const m = $("#main");
+  if(!D.crops.length){
+    m.innerHTML = `<div id="empty"><h2>No crops yet</h2><p>${D.frames_waiting} done frame(s) are ready. Click <b>Generate crops</b>: each labeled player is tracked for a few seconds around the frame and cut into torso crops for you to review.</p></div>`;
+    return;
+  }
+  if(!groups.length){ m.innerHTML = `<div id="empty"><p>Nothing here with this filter. ${D.summary.todo ? "" : "Every crop is reviewed 🎉"}</p></div>`; return; }
+  m.innerHTML = groups.map((g, i) => {
+    const c0 = g[0];
+    const t = c0.frame_id.split("_").pop();
+    return `<section class="group" data-g="${i}"><div class="ghead"><b>${c0.suggested === "unknown" ? "no number" : "#" + c0.suggested}</b>
+      <span class="team-${c0.team}">${c0.team}</span><span class="muted">${c0.cls} · ${c0.video} frame ${+t} · box ${c0.box_id} · ${g.length} crops</span></div>
+      <div class="cards">${g.map((c, j) => `<div class="card ${state(c)}" data-g="${i}" data-c="${j}" title="${c.id}">
+        ${c.source === "label" ? '<span class="src">label</span>' : ""}<img loading="lazy" src="/ocr/img/${c.id}.jpg">
+        <div class="cap"><span class="muted">${c.dt > 0 ? "+" : ""}${c.dt.toFixed(1)}s</span><span class="lab">${c.label == null ? "·" : c.label === "unknown" ? "unk" : "#" + c.label}</span></div></div>`).join("")}</div></section>`;
+  }).join("");
+  select(gi, ci, false);
+}
+function cardEl(g, c){ return document.querySelector(`.card[data-g="${g}"][data-c="${c}"]`); }
+function select(g, c, scroll = true){
+  document.querySelectorAll(".card.sel").forEach(e => { e.classList.remove("sel"); e.querySelector(".typing")?.remove(); });
+  document.querySelectorAll(".group.cur").forEach(e => e.classList.remove("cur"));
+  gi = g; ci = c; typed = "";
+  const el = cardEl(g, c); if(!el) return;
+  el.classList.add("sel"); el.closest(".group").classList.add("cur");
+  if(scroll) el.scrollIntoView({block:"nearest", behavior:"smooth"});
+}
+function refreshCard(g, c){
+  const el = cardEl(g, c), x = groups[g][c]; if(!el) return;
+  el.className = `card ${state(x)}` + (g === gi && c === ci ? " sel" : "");
+  el.querySelector(".lab").textContent = x.label == null ? "·" : x.label === "unknown" ? "unk" : "#" + x.label;
+}
+function setLabel(g, c, label){
+  const x = groups[g][c]; const prev = x.label; x.label = label; refreshCard(g, c);
+  saving = saving.then(() => api("PUT", `/api/ocr/${x.id}`, {label}).then(r => { D.summary = r.summary; summary(); })
+    .catch(e => { x.label = prev; refreshCard(g, c); msg(e.message, "err"); }));
+}
+function advance(){
+  const g = groups[gi];
+  if(ci + 1 < g.length) return select(gi, ci + 1);
+  if(gi + 1 < groups.length) return select(gi + 1, 0);
+}
+function commitTyped(){
+  if(!typed) return false;
+  setLabel(gi, ci, String(parseInt(typed, 10))); typed = ""; advance(); return true;
+}
+function showTyped(){
+  const el = cardEl(gi, ci); if(!el) return;
+  let t = el.querySelector(".typing");
+  if(!t){ t = document.createElement("div"); t.className = "typing"; el.appendChild(t); }
+  t.textContent = typed;
+}
+function rest(label){
+  groups[gi].forEach((x, j) => { if(x.label == null) setLabel(gi, j, label === "suggested" ? x.suggested : label); });
+  if(gi + 1 < groups.length) select(gi + 1, 0);
+}
+
+document.addEventListener("keydown", e => {
+  if(document.querySelector("dialog[open]") || e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if(!groups.length || e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key;
+  if(/^[0-9]$/.test(k)){ e.preventDefault(); typed += k; showTyped(); if(typed.length === 2) commitTyped(); return; }
+  if(k === "Enter"){ e.preventDefault();
+    if(e.shiftKey) return rest("suggested");
+    if(commitTyped()) return;
+    setLabel(gi, ci, groups[gi][ci].suggested); advance(); return; }
+  if(k === "u" || k === "U"){ e.preventDefault(); if(e.shiftKey) return rest("unknown"); typed = ""; setLabel(gi, ci, "unknown"); advance(); return; }
+  if(k === "Backspace"){ e.preventDefault(); if(typed){ typed = typed.slice(0, -1); showTyped(); } else setLabel(gi, ci, null); return; }
+  if(k === "Escape"){ typed = ""; select(gi, ci, false); return; }
+  if(k === "ArrowRight"){ e.preventDefault(); return advance(); }
+  if(k === "ArrowLeft"){ e.preventDefault(); if(ci > 0) select(gi, ci - 1); else if(gi > 0) select(gi - 1, groups[gi-1].length - 1); return; }
+  if(k === "ArrowDown"){ e.preventDefault(); if(gi + 1 < groups.length) select(gi + 1, 0); return; }
+  if(k === "ArrowUp"){ e.preventDefault(); if(gi > 0) select(gi - 1, 0); return; }
+});
+$("#main").addEventListener("click", e => { const c = e.target.closest(".card"); if(c) select(+c.dataset.g, +c.dataset.c, false); });
+$("#filter").onchange = () => build(false);
+$("#game").onchange = () => build(false);
+
+// ---- generate
+let polling = null;
+function job(){
+  const j = D.job, running = j.state === "running";
+  $("#genBtn").textContent = running ? `Generating… ${j.total ? Math.round(100*j.done/j.total) + "%" : ""}` : "Generate crops";
+  $("#genProg").style.display = j.state === "idle" ? "none" : "";
+  $("#gBar").max = j.total || 1; $("#gBar").value = j.done; $("#gMsg").textContent = j.message;
+  $("#gGo").disabled = running;
+  if(running && !polling) polling = setInterval(async () => {
+    const r = await api("GET", "/api/ocr"); D.job = r.job; job();
+    if(r.job.state !== "running"){ clearInterval(polling); polling = null; await load(true);
+      msg(r.job.message, r.job.state === "error" ? "err" : "ok"); }
+  }, 1500);
+}
+$("#genBtn").onclick = () => {
+  $("#gModel").value ||= D.default_model;
+  $("#genWaiting").textContent = D.frames_waiting ? `${D.frames_waiting} done frame(s) haven't been processed yet. This takes roughly a few seconds per frame.` : "Every done frame is already processed. Label more frames, or close.";
+  $("#genDlg").showModal();
+};
+$("#gClose").onclick = () => $("#genDlg").close();
+$("#gGo").onclick = async () => {
+  try{ D.job = await api("POST", "/api/ocr/generate", {model: $("#gModel").value, window_s: +$("#gWin").value, step: +$("#gStep").value}); job(); }
+  catch(e){ $("#gMsg").textContent = e.message; $("#genProg").style.display = ""; }
+};
+
+// ---- export
+$("#expBtn").onclick = () => {
+  $("#eTest").innerHTML = D.games.map(g => `<label style="min-width:0;color:var(--fg)"><input type="checkbox" value="${g}"> ${g}</label>`).join(" ");
+  $("#eRes").textContent = ""; $("#expDlg").showModal();
+};
+$("#eClose").onclick = () => $("#expDlg").close();
+$("#eGo").onclick = async () => {
+  try{
+    const test = [...document.querySelectorAll("#eTest input:checked")].map(x => x.value);
+    const r = await api("POST", "/api/ocr/export", {out: $("#eOut").value, test_games: test, include_unknown: $("#eUnk").checked});
+    $("#eRes").innerHTML = `Wrote ${r.crops} crops to <code>${r.out_rel}</code>: ` +
+      Object.entries(r.splits).map(([s, c]) => `${s} ${c.crops} (${c.readable} readable)`).join(", ");
+  }catch(e){ $("#eRes").textContent = e.message; }
+};
+
+// ---- help
+$("#helpBtn").onclick = () => $("#helpDlg").showModal();
+$("#hClose").onclick = () => { $("#helpDlg").close(); try{ localStorage.setItem("hvl-ocr-help", "1"); }catch(_){} };
+
+load().then(() => { try{ if(!localStorage.getItem("hvl-ocr-help") && D.crops.length) $("#helpDlg").showModal(); }catch(_){} })
+  .catch(e => msg("Couldn't load: " + e.message, "err"));
+</script>
+</body>
+</html>
