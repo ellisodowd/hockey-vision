@@ -7,9 +7,16 @@ downstream. Add a backend by implementing ``read`` and registering it in :func:`
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Optional, Protocol, Sequence
 
 import numpy as np
+
+# Local copies of the pretrained weights, so they load without the download caches. Git ignores
+# models/; when a file isn't there (a fresh clone, Colab) the backends download it as before.
+MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
+PARSEQ_PRETRAINED = MODELS_DIR / "parseq-bb5792a6.pt"
+EASYOCR_DIR = MODELS_DIR / "easyocr"
 
 
 @dataclass(frozen=True)
@@ -64,7 +71,9 @@ class EasyOCRBackend:
         if gpu is None:  # default: use a GPU when available (EasyOCR picks CUDA, then MPS)
             import torch
             gpu = torch.cuda.is_available() or torch.backends.mps.is_available()
-        self.reader = easyocr.Reader(["en"], gpu=gpu, verbose=False)
+        local = EASYOCR_DIR.is_dir() and any(EASYOCR_DIR.glob("*.pth"))
+        self.reader = easyocr.Reader(["en"], gpu=gpu, verbose=False,
+                                     **({"model_storage_directory": str(EASYOCR_DIR)} if local else {}))
 
     def read(self, crops: Sequence[np.ndarray]) -> list[OCRRead]:  # pragma: no cover - needs model
         out = []
@@ -86,7 +95,9 @@ class PARSeqBackend:
     the confidence is the product of each chosen token's probability under the *full* charset, so
     a crop the model thinks says letters scores low instead of being forced into a confident number.
 
-    To use fine-tuned weights later, pass ``checkpoint=`` (a state_dict saved from the same model).
+    The pretrained weights load from ``models/parseq-bb5792a6.pt`` when that file exists, else
+    from torch.hub's download. For fine-tuned weights pass ``checkpoint=`` (a state_dict saved from
+    the same model, e.g. by notebooks/03_train_ocr_colab.ipynb).
     """
 
     def __init__(self, device: Optional[str] = None, checkpoint: Optional[str] = None,
@@ -96,12 +107,18 @@ class PARSeqBackend:
             import warnings
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
+                if checkpoint is None and PARSEQ_PRETRAINED.exists():
+                    checkpoint = str(PARSEQ_PRETRAINED)
                 model = torch.hub.load("baudm/parseq", "parseq", pretrained=checkpoint is None,
                                        trust_repo=True, verbose=False)
         except ImportError as e:  # pragma: no cover - optional dependency
             raise ValueError("PARSeq backend needs `pip install pytorch_lightning timm nltk`") from e
         if checkpoint:
-            model.load_state_dict(torch.load(checkpoint, map_location="cpu"))
+            sd = torch.load(checkpoint, map_location="cpu")
+            if all(k.startswith("model.") for k in sd):
+                model.load_state_dict(sd)          # fine-tuned: the whole Lightning system
+            else:
+                model.model.load_state_dict(sd)    # the released pretrained file: the inner model
         self.torch = torch
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = model.eval().to(self.device)

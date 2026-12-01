@@ -38,6 +38,7 @@ def main(
     # Identity (jersey OCR + team color), see identify/identity.py
     identify: bool = typer.Option(False, "--identify", help="Run the per-track identity state machine (OCR only on tracks whose number is in doubt)."),
     ocr: str = typer.Option("none", "--ocr", help="OCR backend: none | easyocr | parseq. 'none' still runs team color + state tracking."),
+    ocr_weights: Optional[Path] = typer.Option(None, "--ocr-weights", help="Fine-tuned PARSeq weights (.pt state_dict, e.g. from notebooks/03_train_ocr_colab.ipynb); needs --ocr parseq. Default: pretrained PARSeq."),
     roster: Optional[Path] = typer.Option(None, "--roster", help='JSON {"home": [..], "away": [..]}; OCR reads not on it are discarded.'),
     teams: bool = typer.Option(True, "--teams/--no-teams", help="Split players into a white team (W) and an other-color team (C) by jersey color."),
     ocr_every: int = typer.Option(3, "--ocr-every", help="Min processed frames between OCR attempts on one track."),
@@ -63,6 +64,13 @@ def main(
         typer.echo(f"error: model not found: {model}", err=True)
         raise typer.Exit(code=2)
 
+    if ocr_weights is not None and ocr != "parseq":
+        typer.echo("error: --ocr-weights needs --ocr parseq", err=True)
+        raise typer.Exit(code=2)
+    if ocr_weights is not None and not ocr_weights.exists():
+        typer.echo(f"error: OCR weights not found: {ocr_weights}", err=True)
+        raise typer.Exit(code=2)
+
     if roster is not None and not roster.exists():
         typer.echo(f"error: roster not found: {roster}", err=True)
         raise typer.Exit(code=2)
@@ -79,7 +87,8 @@ def main(
             imgsz=imgsz, conf=conf, iou=iou, classes=classes, device=device,
             start=start, end=end, stride=stride, max_frames=max_frames,
             save_video=save_video, video_scale=video_scale, tracker_kwargs=kwargs,
-            identify=identify, ocr=ocr, roster=str(roster) if roster else None, teams=teams,
+            identify=identify, ocr=ocr, ocr_weights=str(ocr_weights) if ocr_weights else None,
+            roster=str(roster) if roster else None, teams=teams,
             identity_kwargs=dict(ocr_every=ocr_every, lock_reads=lock_reads,
                                  min_read_conf=min_read_conf, min_box_h=min_box_h,
                                  lock_weight=lock_weight, good_box_h=good_box_h, sharp_ref=sharp_ref,

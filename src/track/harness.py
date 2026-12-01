@@ -69,6 +69,7 @@ def run_track(
     tracker_kwargs: Optional[dict] = None,
     identify: bool = False,
     ocr: str = "none",
+    ocr_weights: Optional[str] = None,
     roster: Optional[str] = None,
     teams: bool = True,
     identity_kwargs: Optional[dict] = None,
@@ -92,7 +93,7 @@ def run_track(
         id_kw = dict(identity_kwargs or {})
         id_kw["skip_classes"] = skip_class_ids(id_kw.pop("skip_classes", None), det.names)
         mgr = IdentityManager(
-            build_ocr(ocr),
+            build_ocr(ocr, **({"checkpoint": ocr_weights} if ocr_weights else {})),
             roster=Roster.load(roster),
             teams=TeamAssigner() if teams else None,
             config=IdentityConfig(**id_kw),
@@ -174,7 +175,8 @@ def run_track(
         "boxes": len(rows),
         "unique_ids": len(ids),
         "mean_track_len": round(sum(lengths.values()) / len(lengths), 1) if lengths else 0,
-        "params": {"imgsz": imgsz, "conf": conf, "iou": iou, "classes": det.classes, "stride": stride},
+        "params": {"imgsz": imgsz, "conf": conf, "iou": iou, "classes": det.classes, "stride": stride,
+                   "model": model_path, "ocr": ocr if identify else None, "ocr_weights": ocr_weights if identify else None},
         "seconds": round(elapsed, 2),
         "fps": round(n_done / elapsed, 2) if elapsed else None,
         "timing": timing,

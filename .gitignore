@@ -13,3 +13,4 @@ out/
 *.egg-info/
 .pytest_cache/
 datasets/
+models/
