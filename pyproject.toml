@@ -28,6 +28,7 @@ hv-eval = "eval.cli:app"
 hv-seq = "data.cli:app"
 hv-label = "label.cli:app"
 hv-label-mcp = "label.mcp_server:main"
+hv-rink = "rink.cli:app"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -35,6 +36,7 @@ py-modules = ["frames", "mot_format", "viz"]
 
 [tool.setuptools.package-data]
 label = ["static/*"]
+rink = ["static/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

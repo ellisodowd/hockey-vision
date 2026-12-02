@@ -1,0 +1,745 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rink Calibration</title>
+<style>
+  :root {
+    --bg: #15171c; --panel: #1d2027; --line: #2c313b; --text: #e6e8ec; --dim: #8a919e;
+    --good: #2fbf71; --warn: #f0b429; --bad: #ef4b4b; --hl: #ffd400; --arrow: #ff4fd8;
+    --red: #e04848; --blue: #3b82f6; --boards: #d6d9de; --accent: #4f8cff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px 12px;
+    border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 14px; margin: 0 6px 0 0; font-weight: 600; }
+  .stat { color: var(--dim); white-space: nowrap; }
+  .stat b { color: var(--text); font-weight: 600; }
+  .grow { flex: 1; }
+  button, select { background: #272b34; color: var(--text); border: 1px solid #3a404c; border-radius: 6px;
+    padding: 4px 10px; font: inherit; cursor: pointer; }
+  button:hover, select:hover { border-color: #566070; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  label.chk { display: inline-flex; gap: 4px; align-items: center; color: var(--dim); cursor: pointer; white-space: nowrap; }
+  .seg { display: inline-flex; border: 1px solid #3a404c; border-radius: 6px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; background: transparent; color: var(--dim); }
+  .seg button.on { background: #343a46; color: var(--text); }
+  #hint { padding: 6px 12px; color: var(--dim); border-bottom: 1px solid var(--line); min-height: 30px; }
+  #hint b { color: var(--hl); }
+  main { flex: 1; display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); grid-template-rows: minmax(0, 1fr) 210px;
+    gap: 8px; padding: 8px; min-height: 0; }
+  .pane { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; min-height: 200px; }
+  .pane canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .pane .tag { position: absolute; left: 8px; top: 6px; color: var(--dim); font-size: 12px; pointer-events: none;
+    background: rgba(21,23,28,.7); padding: 1px 6px; border-radius: 4px; }
+  #camPane canvas { cursor: crosshair; }
+  #camPane.panning canvas { cursor: grabbing; }
+  #listPane { grid-column: 1 / -1; overflow: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 3px 8px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { position: sticky; top: 0; background: var(--panel); color: var(--dim); font-weight: 500; z-index: 1; }
+  tr { cursor: pointer; }
+  tr:hover td { background: #252932; }
+  tr.active td { background: #3a3417; }
+  tr.unset td { color: var(--dim); }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; vertical-align: -1px; }
+  .x { border: 0; background: none; color: var(--dim); padding: 0 4px; }
+  .x:hover { color: var(--bad); }
+  #tip { position: fixed; pointer-events: none; background: #0e0f12; border: 1px solid #3a404c; border-radius: 6px;
+    padding: 5px 8px; font-size: 12px; display: none; z-index: 10; max-width: 320px; }
+  #toast { position: fixed; right: 16px; bottom: 16px; background: #0e0f12; border: 1px solid #3a404c; border-radius: 8px;
+    padding: 10px 14px; display: none; z-index: 11; max-width: 480px; }
+  .legend { display: inline-flex; gap: 10px; color: var(--dim); }
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; grid-template-rows: 55vh 45vh 260px; }
+    #listPane { grid-column: auto; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Rink calibration</h1>
+  <span class="stat" id="sPoints">points <b>0</b></span>
+  <span class="stat" id="sRms">fit <b>—</b></span>
+  <span class="stat" id="sLoo">leave-one-out <b>—</b></span>
+  <span class="stat" id="sOut"></span>
+  <span class="grow"></span>
+  <label class="chk" title="Lens model">lens
+    <select id="dist"></select></label>
+  <label class="chk" title="Smooth correction on top of the lens, for stitched panoramas. Bigger number = stiffer; auto picks it by leave-one-out.">warp
+    <select id="warp"><option value="off">off</option><option value="auto">auto</option><option value="1">1 (loose)</option><option value="10">10</option><option value="100">100</option><option value="1000">1000</option><option value="10000">10000 (stiff)</option></select></label>
+  <span class="seg" title="How landmarks are colored">
+    <button id="modeQuality" class="on">by fit</button><button id="modeType">by marking</button>
+  </span>
+  <label class="chk"><input type="checkbox" id="showOverlay" checked> template</label>
+  <label class="chk"><input type="checkbox" id="showGrid"> 5 m grid</label>
+  <label class="chk"><input type="checkbox" id="showPred" checked> predicted</label>
+  <label class="chk"><input type="checkbox" id="showLabels" checked> numbers</label>
+  <label class="chk" title="Small squares along the drawn lines and circles: drag one onto the paint to pin that marking there"><input type="checkbox" id="showHandles" checked> handles</label>
+  <label class="chk" title="How much each point along a marking (diamond) counts compared with a landmark (circle)">diamonds ×
+    <input type="range" id="cw" min="-1" max="1" step="0.05" value="0" style="width:80px"> <b id="cwVal">1.0</b></label>
+  <label class="chk" id="wBox" style="display:none" title="How much the selected point counts: 3 = like clicking it three times">selected weight
+    <input type="range" id="wSel" min="-1" max="1" step="0.05" value="0" style="width:90px"> <b id="wVal">1.0</b></label>
+  <button id="btnUndo" title="Undo the last change to points (Ctrl+Z)" disabled>Undo</button>
+  <select id="reset" title="Reset">
+    <option value="" selected>Reset…</option>
+    <option value="view">Fit camera view</option>
+    <option value="curves">Clear points along markings</option>
+    <option value="all">Clear all points</option>
+  </select>
+  <button id="btnLoo" title="Refit once per point, leaving it out, to measure honest accuracy">Leave-one-out</button>
+  <button id="btnExport">Export PNG</button>
+  <button id="btnSave" class="primary">Accept &amp; save</button>
+</header>
+<div id="hint"></div>
+<main>
+  <div class="pane" id="camPane"><canvas id="cam"></canvas><span class="tag">camera · scroll to zoom, drag to pan</span></div>
+  <div class="pane" id="rinkPane"><canvas id="rink"></canvas><span class="tag">rink (NHL, top-down) · click a landmark, or a line/circle to trace it</span></div>
+  <div class="pane" id="listPane">
+    <table>
+      <thead><tr><th>#</th><th>landmark</th><th>status</th><th>error (px)</th><th>error (m)</th><th>leave-one-out (m)</th><th></th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+</main>
+<div id="tip"></div>
+<div id="toast"></div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const C = {};
+for (const k of ["good", "warn", "bad", "hl", "arrow", "red", "blue", "boards", "dim"]) C[k] = css("--" + k);
+const TYPE_COLOR = { red: C.red, blue: C.blue, boards: C.boards, crease: C.red };
+
+const S = {
+  state: null, img: null, points: {}, curves: {}, weights: {}, fit: null, loo: {}, active: null, hover: null,
+  marking: null,      // marking id whose points are being placed (click along it in the camera)
+  curveSel: null,     // [marking, index] of a selected point along a marking
+  mode: "quality", seq: 0, view: { s: 1, ox: 0, oy: 0 }, dirty: false,
+};
+const LM = {};  // id -> landmark
+const MK = {};  // id -> marking
+
+// ---------------------------------------------------------------- canvases
+function setupCanvas(cv) {
+  const r = cv.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  cv.width = Math.max(1, Math.round(r.width * dpr));
+  cv.height = Math.max(1, Math.round(r.height * dpr));
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: r.width, h: r.height };
+}
+
+// Camera view: screen = image * s + o
+const cam = $("cam"), rink = $("rink");
+const toScreen = (p) => [p[0] * S.view.s + S.view.ox, p[1] * S.view.s + S.view.oy];
+const toImage = (x, y) => [(x - S.view.ox) / S.view.s, (y - S.view.oy) / S.view.s];
+
+function fitView() {
+  const r = cam.getBoundingClientRect(), [w, h] = S.state.image_size;
+  const s = Math.min(r.width / w, r.height / h);
+  S.view = { s, ox: (r.width - w * s) / 2, oy: (r.height - h * s) / 2 };
+}
+
+// Rink view: far side (+y) at the top, like the camera.
+let RV = null;
+function rinkView() {
+  const r = rink.getBoundingClientRect(), pad = 2.0;
+  const L = 2 * S.state.rink.half_l + 2 * pad, W = 2 * S.state.rink.half_w + 2 * pad;
+  const s = Math.min(r.width / L, r.height / W);
+  RV = { s, ox: (r.width - L * s) / 2 + pad * s, oy: (r.height - W * s) / 2 + pad * s };
+}
+const rinkPx = (x, y) => [(x + S.state.rink.half_l) * RV.s + RV.ox, (S.state.rink.half_w - y) * RV.s + RV.oy];
+
+// ---------------------------------------------------------------- colors
+function pointInfo(id) { return S.fit && S.fit.ok ? S.fit.points[id] : null; }
+function qualityColor(id) {
+  const p = pointInfo(id);
+  if (!p) return C.dim;
+  if (p.outlier || p.residual_px >= 5) return C.bad;
+  return p.residual_px >= 2 ? C.warn : C.good;
+}
+function lmColor(id) {
+  if (!(id in S.points)) return C.dim;
+  return S.mode === "quality" ? qualityColor(id) : TYPE_COLOR[LM[id].color];
+}
+
+function curveInfo(mid, i) { return S.fit && S.fit.ok && S.fit.curves && S.fit.curves[mid] ? S.fit.curves[mid][i] : null; }
+function curveColor(mid, i) {
+  if (S.mode !== "quality") return TYPE_COLOR[MK[mid].color];
+  const c = curveInfo(mid, i);
+  if (!c) return C.dim;
+  if (c.outlier || c.residual_px >= 5) return C.bad;
+  return c.residual_px >= 2 ? C.warn : C.good;
+}
+const wOf = (id) => S.weights[id] || 1;                       // landmark weight
+const cwOf = (q) => (q.length > 2 ? q[2] : 1);                 // a curve point's own weight
+const curveW = () => Math.pow(10, Number($("cw").value));      // diamonds vs landmarks
+const sizeFor = (w) => 5 * Math.min(2, Math.max(0.7, Math.sqrt(w)));
+const fmtW = (w) => (w >= 10 ? w.toFixed(0) : w.toFixed(1));
+function nCurvePts() { return Object.values(S.curves).reduce((a, v) => a + v.length, 0); }
+function diamond(ctx, x, y, r, color, sel) {
+  if (sel) { ctx.beginPath(); ctx.arc(x, y, r + 6, 0, 2 * Math.PI); ctx.lineWidth = 3; ctx.strokeStyle = C.hl; ctx.stroke(); }
+  ctx.beginPath(); ctx.moveTo(x, y - r); ctx.lineTo(x + r, y); ctx.lineTo(x, y + r); ctx.lineTo(x - r, y); ctx.closePath();
+  ctx.fillStyle = color; ctx.fill(); ctx.lineWidth = 1.2; ctx.strokeStyle = "#000"; ctx.stroke();
+}
+
+// ---------------------------------------------------------------- drawing
+function drawPolyline(ctx, pts, map, close) {
+  let pen = false;
+  ctx.beginPath();
+  for (const p of pts) {
+    if (!p) { pen = false; continue; }
+    const [x, y] = map(p);
+    if (pen) ctx.lineTo(x, y); else { ctx.moveTo(x, y); pen = true; }
+  }
+  if (close) ctx.closePath();
+  ctx.stroke();
+}
+
+function marker(ctx, x, y, r, color, filled, n, ring) {
+  if (ring) {
+    ctx.beginPath(); ctx.arc(x, y, r + 7, 0, 2 * Math.PI);
+    ctx.lineWidth = 3; ctx.strokeStyle = C.hl; ctx.stroke();
+  }
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 2 * Math.PI);
+  if (filled) { ctx.fillStyle = color; ctx.fill(); ctx.lineWidth = 1.5; ctx.strokeStyle = "#000"; ctx.stroke(); }
+  else { ctx.lineWidth = 2; ctx.strokeStyle = color; ctx.stroke(); }
+  if (n != null && $("showLabels").checked) {
+    ctx.font = "600 11px system-ui, sans-serif"; ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.85)";
+    ctx.strokeText(n, x + r + 3, y - r - 2); ctx.fillStyle = "#fff"; ctx.fillText(n, x + r + 3, y - r - 2);
+  }
+}
+
+function drawCam() {
+  const { ctx, w, h } = setupCanvas(cam);
+  ctx.fillStyle = "#0b0c0f"; ctx.fillRect(0, 0, w, h);
+  if (!S.img) return;
+  const [iw, ih] = S.state.image_size, v = S.view;
+  ctx.imageSmoothingEnabled = v.s < 2;
+  ctx.drawImage(S.img, v.ox, v.oy, iw * v.s, ih * v.s);
+  const fit = S.fit && S.fit.ok ? S.fit : null;
+  if (fit && $("showGrid").checked) {
+    ctx.strokeStyle = "rgba(255,255,255,.55)"; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+    for (const g of fit.grid) drawPolyline(ctx, g, toScreen, false);
+    ctx.setLineDash([]);
+  }
+  if (fit && $("showOverlay").checked) {
+    ctx.globalAlpha = 0.9;
+    for (const m of fit.overlay) {
+      const on = m.id === S.marking;
+      ctx.strokeStyle = on ? C.hl : TYPE_COLOR[m.color]; ctx.lineWidth = on ? 3 : (m.color === "boards" ? 1.5 : 2);
+      for (const pl of m.polylines) drawPolyline(ctx, pl, toScreen, false);
+    }
+    ctx.globalAlpha = 1;
+  }
+  if (fit && $("showPred").checked) {
+    for (const l of S.state.landmarks) {
+      if (l.id in S.points) continue;
+      const p = fit.predicted[l.id];
+      if (!p) continue;
+      const [x, y] = toScreen(p);
+      marker(ctx, x, y, 5, "rgba(255,255,255,.75)", false, l.n, l.id === S.active || l.id === S.hover);
+    }
+  }
+  // error arrows: from the clicked point to where the model puts that landmark
+  if (fit) {
+    ctx.strokeStyle = C.arrow; ctx.fillStyle = C.arrow; ctx.lineWidth = 1.5;
+    for (const id in S.points) {
+      const q = fit.predicted[id]; if (!q) continue;
+      const [x0, y0] = toScreen(S.points[id]), [x1, y1] = toScreen(q);
+      const d = Math.hypot(x1 - x0, y1 - y0); if (d < 3) continue;
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+      const a = Math.atan2(y1 - y0, x1 - x0), hl = Math.min(8, d / 2);
+      ctx.beginPath(); ctx.moveTo(x1, y1);
+      ctx.lineTo(x1 - hl * Math.cos(a - .45), y1 - hl * Math.sin(a - .45));
+      ctx.lineTo(x1 - hl * Math.cos(a + .45), y1 - hl * Math.sin(a + .45)); ctx.fill();
+    }
+  }
+  for (const [mid, x, y] of visibleHandles()) {
+    ctx.beginPath(); ctx.rect(x - 3.5, y - 3.5, 7, 7);
+    ctx.fillStyle = "rgba(0,0,0,.35)"; ctx.fill();
+    ctx.lineWidth = 1.5; ctx.strokeStyle = mid === S.marking ? C.hl : "#fff"; ctx.stroke();
+  }
+  for (const mid in S.curves) {
+    S.curves[mid].forEach((q, i) => {
+      const [x, y] = toScreen(q);
+      const sel = S.curveSel && S.curveSel[0] === mid && S.curveSel[1] === i;
+      diamond(ctx, x, y, sizeFor(cwOf(q) * curveW()), curveColor(mid, i), sel);
+      if (mid === S.marking && !sel) { ctx.beginPath(); ctx.arc(x, y, 8, 0, 2 * Math.PI); ctx.lineWidth = 1.5; ctx.strokeStyle = C.hl; ctx.stroke(); }
+    });
+  }
+  for (const l of S.state.landmarks) {
+    if (!(l.id in S.points)) continue;
+    const [x, y] = toScreen(S.points[l.id]);
+    marker(ctx, x, y, sizeFor(wOf(l.id)), lmColor(l.id), true, l.n, l.id === S.active || l.id === S.hover);
+  }
+}
+
+function drawRink() {
+  const { ctx, w, h } = setupCanvas(rink);
+  rinkView();
+  ctx.fillStyle = "#1d2027"; ctx.fillRect(0, 0, w, h);
+  const map = (p) => rinkPx(p[0], p[1]);
+  for (const m of S.state.markings) {
+    const col = m.id === "boards" ? "#3a404c" : TYPE_COLOR[m.color];
+    for (const pl of m.polylines) {
+      if (m.id === "boards") { // ice surface
+        ctx.beginPath(); pl.forEach((p, i) => { const [x, y] = map(p); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+        ctx.closePath(); ctx.fillStyle = "#eef1f5"; ctx.fill();
+      }
+      const on = m.id === S.marking, has = (S.curves[m.id] || []).length > 0;
+      ctx.strokeStyle = on ? C.hl : col; ctx.lineWidth = Math.max(on ? 4 : has ? 2.5 : 1, m.width * RV.s);
+      if (m.filled) {
+        ctx.beginPath(); pl.forEach((p, i) => { const [x, y] = map(p); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+        ctx.closePath(); ctx.fillStyle = col; ctx.fill();
+      } else drawPolyline(ctx, pl, map, m.closed);
+    }
+  }
+  if ($("showGrid").checked) {
+    ctx.strokeStyle = "rgba(0,0,0,.25)"; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+    for (const g of S.state.grid) drawPolyline(ctx, g, map, false);
+    ctx.setLineDash([]);
+  }
+  for (const l of S.state.landmarks) {
+    const [x, y] = rinkPx(l.x, l.y), set = l.id in S.points;
+    const ring = l.id === S.active || l.id === S.hover;
+    if (set) marker(ctx, x, y, 5, lmColor(l.id), true, l.n, ring);
+    else marker(ctx, x, y, 4, "#7d8592", false, l.n, ring);
+  }
+}
+
+function drawAll() { if (S.state) { drawCam(); drawRink(); } }
+
+// ---------------------------------------------------------------- table + header
+function fmt(v, d) { return v == null ? "—" : v.toFixed(d); }
+function renderRows() {
+  const tb = $("rows"); tb.innerHTML = "";
+  for (const mid of Object.keys(S.curves)) {
+    const n = S.curves[mid].length; if (!n) continue;
+    const infos = S.curves[mid].map((_, i) => curveInfo(mid, i)).filter(Boolean);
+    const rms = infos.length ? Math.sqrt(infos.reduce((a, c) => a + c.residual_px ** 2, 0) / infos.length) : null;
+    const nOut = infos.filter((c) => c.outlier).length;
+    const tr = document.createElement("tr");
+    tr.className = mid === S.marking ? "active" : "";
+    tr.innerHTML = `<td>◆</td><td><span class="dot" style="background:${TYPE_COLOR[MK[mid].color]};border-radius:2px"></span> ${mid}</td>
+      <td>${n} point(s) along it${nOut ? ` · <span style="color:${C.bad}">${nOut} outlier(s)</span>` : ""}</td><td>${fmt(rms, 1)}</td><td>—</td><td>—</td>
+      <td><button class="x" title="Remove all points on this marking">✕</button></td>`;
+    tr.onclick = (e) => {
+      if (e.target.classList.contains("x")) { delete S.curves[mid]; if (S.marking === mid) S.marking = null; S.curveSel = null; scheduleFit(); renderAll(); return; }
+      setMarking(S.marking === mid ? null : mid);
+    };
+    tb.appendChild(tr);
+  }
+  for (const l of S.state.landmarks) {
+    const tr = document.createElement("tr"), set = l.id in S.points, p = pointInfo(l.id);
+    tr.className = (set ? "" : "unset ") + (l.id === S.active ? "active" : "");
+    const loo = S.loo[l.id];
+    const status = !set ? "not placed" : p ? (p.outlier ? "outlier" : "placed") : "placed";
+    tr.innerHTML = `<td>${l.n}</td><td><span class="dot" style="background:${set ? lmColor(l.id) : "transparent"};border:1px solid ${TYPE_COLOR[l.color]}"></span> ${l.id}</td>
+      <td>${status}</td><td>${p ? fmt(p.residual_px, 1) : "—"}</td><td>${p ? fmt(p.residual_m, 2) : "—"}</td><td>${fmt(loo, 2)}</td>
+      <td>${set ? `<button class="x" title="Remove point">✕</button>` : ""}</td>`;
+    tr.onclick = (e) => {
+      if (e.target.classList.contains("x")) { removePoint(l.id); return; }
+      setActive(S.active === l.id ? null : l.id);
+    };
+    tr.onmouseenter = () => { S.hover = l.id; drawAll(); };
+    tr.onmouseleave = () => { if (S.hover === l.id) { S.hover = null; drawAll(); } };
+    tb.appendChild(tr);
+  }
+}
+
+function renderHeader() {
+  const n = Object.keys(S.points).length;
+  const nc = nCurvePts();
+  $("sPoints").innerHTML = `points <b>${n}</b> / ${S.state.landmarks.length}` + (nc ? ` · <b>${nc}</b> along markings` : "");
+  const f = S.fit;
+  if (f && f.ok) {
+    $("sRms").innerHTML = `fit <b>${fmt(f.stats.rms_px, 2)} px</b> · <b>${fmt(f.stats.rms_m, 2)} m</b> rms`
+      + (f.stats.curve_rms_px != null ? ` · markings <b>${fmt(f.stats.curve_rms_px, 1)} px</b>` : "")
+      + (f.stats.warp ? ` · warp <b>${fmt(f.stats.warp_rms_m, 2)} m</b> rms (max ${fmt(f.stats.warp_max_m, 1)}, stiffness ${f.stats.warp_smooth})` : "");
+    $("sOut").innerHTML = f.stats.n_outliers ? `<b style="color:${C.bad}">${f.stats.n_outliers} outlier(s)</b>` : "";
+  } else {
+    $("sRms").innerHTML = `fit <b>—</b>`; $("sOut").innerHTML = "";
+  }
+  const vals = Object.values(S.loo).filter((v) => v != null);
+  $("sLoo").innerHTML = vals.length
+    ? `leave-one-out <b>${Math.sqrt(vals.reduce((a, v) => a + v * v, 0) / vals.length).toFixed(2)} m</b> rms`
+    : `leave-one-out <b>—</b>`;
+  renderHint();
+}
+
+// The "selected weight" slider edits whichever placed landmark or diamond is selected.
+function selTarget() {
+  if (S.curveSel && S.curves[S.curveSel[0]] && S.curves[S.curveSel[0]][S.curveSel[1]]) return { curve: S.curveSel };
+  if (S.active && S.active in S.points) return { id: S.active };
+  return null;
+}
+function selWeight(t) { return t.curve ? cwOf(S.curves[t.curve[0]][t.curve[1]]) : wOf(t.id); }
+function setSelWeight(t, w) {
+  w = Math.round(w * 100) / 100;
+  if (t.curve) {
+    const arr = S.curves[t.curve[0]], q = arr[t.curve[1]];
+    arr[t.curve[1]] = Math.abs(w - 1) < 1e-9 ? [q[0], q[1]] : [q[0], q[1], w];
+  } else if (Math.abs(w - 1) < 1e-9) delete S.weights[t.id]; else S.weights[t.id] = w;
+}
+function updateWBox() {
+  const t = selTarget();
+  $("wBox").style.display = t ? "" : "none";
+  if (!t) return;
+  const w = selWeight(t);
+  if (document.activeElement !== $("wSel")) $("wSel").value = Math.log10(w);
+  $("wVal").textContent = fmtW(w);
+}
+function renderHint() {
+  updateWBox();
+  const h = $("hint");
+  if (S.curveSel) {
+    h.innerHTML = `Selected a point on <b>${S.curveSel[0]}</b>: drag to move it, Delete removes it, Esc deselects.`;
+    return;
+  }
+  if (S.marking) {
+    const n = (S.curves[S.marking] || []).length;
+    h.innerHTML = `Click points anywhere along <b>${S.marking}</b> in the camera frame (${n} so far; spread them out). Esc when done.`;
+    return;
+  }
+  if (S.active) {
+    const l = LM[S.active];
+    h.innerHTML = l.id in S.points
+      ? `Selected <b>${l.n} · ${l.id}</b>: drag it on the camera to move it, arrow keys nudge 1 px (Shift: 0.2 px), Delete removes it, Esc deselects.`
+      : `Click where <b>${l.n} · ${l.id}</b> is in the camera frame. Esc cancels.`;
+  } else if (S.fit && !S.fit.ok) {
+    h.textContent = `${S.fit.message}. Click a landmark on the rink diagram (or in the list), then click it in the camera frame.`;
+  } else if (S.fit && S.fit.ok) {
+    h.textContent = "Lines should sit on the painted markings. Drag a small square on a line or circle onto the paint to pin it there. Drag a hollow circle (line ends, dots, posts) to where that spot really is. Click a line or circle on the rink diagram to add points along it by clicking.";
+  } else {
+    h.textContent = "Click a landmark on the rink diagram (or in the list), then click where it is in the camera frame.";
+  }
+}
+
+function renderAll() {
+  renderHeader(); renderRows(); drawAll();
+  if (lastTip && tip.style.display === "block") showTip(S.hover, lastTip);  // refresh numbers after a refit
+}
+
+// ---------------------------------------------------------------- state changes
+function setActive(id) { S.active = id; if (id) { S.marking = null; S.curveSel = null; } renderRows(); renderHint(); drawAll(); }
+function setMarking(mid) { S.marking = mid; S.curveSel = null; if (mid) S.active = null; renderRows(); renderHint(); drawAll(); }
+function removeCurvePoint(mid, i) {
+  S.curves[mid].splice(i, 1); if (!S.curves[mid].length) delete S.curves[mid];
+  S.curveSel = null; S.loo = {}; scheduleFit(); renderAll();
+}
+function setPoint(id, xy) { S.points[id] = xy; S.loo = {}; scheduleFit(); renderAll(); }
+function removePoint(id) { delete S.points[id]; delete S.weights[id]; S.loo = {}; if (S.active === id) S.active = null; scheduleFit(); renderAll(); }
+
+let fitTimer = null;
+function scheduleFit(delay = 120) { recordHistory(); clearTimeout(fitTimer); fitTimer = setTimeout(() => runFit(false), delay); }
+
+// Undo: every change to points goes through scheduleFit, which snapshots the previous state.
+const hist = [];
+let lastSnap = null;
+function snapshot() { return JSON.stringify({ points: S.points, curves: S.curves, weights: S.weights }); }
+function recordHistory() {
+  const now = snapshot();
+  if (lastSnap !== null && now !== lastSnap) { hist.push(lastSnap); if (hist.length > 200) hist.shift(); }
+  lastSnap = now;
+  $("btnUndo").disabled = !hist.length;
+}
+function restore(snap) {
+  const d = JSON.parse(snap);
+  S.points = d.points; S.curves = d.curves; S.weights = d.weights || {}; S.active = null; S.curveSel = null; S.marking = null; S.loo = {};
+  lastSnap = snap; $("btnUndo").disabled = !hist.length;
+  clearTimeout(fitTimer); fitTimer = setTimeout(() => runFit(false), 0); renderAll();
+}
+function undo() { if (hist.length) restore(hist.pop()); }
+
+async function post(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function runFit(loo) {
+  const seq = ++S.seq;
+  try {
+    const res = await post("/api/fit", { ...fitBody(), loo });
+    if (seq !== S.seq) return; // a newer edit is already being fitted
+    S.fit = res;
+    if (loo && res.ok) { S.loo = {}; for (const id in res.points) S.loo[id] = res.points[id].loo_m; }
+    renderAll();
+  } catch (e) { toast("Fit error: " + e.message); }
+}
+
+// ---------------------------------------------------------------- picking
+function nearest(list, x, y, maxD) {
+  let best = null, bd = maxD;
+  for (const [id, sx, sy] of list) { const d = Math.hypot(sx - x, sy - y); if (d < bd) { bd = d; best = id; } }
+  return best;
+}
+function curveHit(x, y) {
+  let best = null, bd = 9;
+  for (const mid in S.curves) S.curves[mid].forEach((q, i) => {
+    const [sx, sy] = toScreen(q), d = Math.hypot(sx - x, sy - y);
+    if (d < bd) { bd = d; best = [mid, i]; }
+  });
+  return best;
+}
+function segDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
+  const t = L ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / L)) : 0;
+  return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+}
+function rinkMarkingHit(x, y) {
+  let best = null, bd = 8;
+  for (const m of S.state.markings) {
+    if (m.filled) continue;  // dots are landmarks, not markings to trace
+    for (const pl of m.polylines) {
+      const pts = m.closed ? pl.concat([pl[0]]) : pl;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const [ax, ay] = rinkPx(pts[i][0], pts[i][1]), [bx, by] = rinkPx(pts[i + 1][0], pts[i + 1][1]);
+        const d = segDist(x, y, ax, ay, bx, by);
+        if (d < bd) { bd = d; best = m.id; }
+      }
+    }
+  }
+  return best;
+}
+function camHits(x, y) {
+  const placed = Object.keys(S.points).map((id) => [id, ...toScreen(S.points[id])]);
+  const hitPlaced = nearest(placed, x, y, 10);
+  if (hitPlaced) return { id: hitPlaced, placed: true };
+  if (S.fit && S.fit.ok && $("showPred").checked) {
+    const pred = S.state.landmarks.filter((l) => !(l.id in S.points) && S.fit.predicted[l.id])
+      .map((l) => [l.id, ...toScreen(S.fit.predicted[l.id])]);
+    const hp = nearest(pred, x, y, 9);
+    if (hp) return { id: hp, placed: false };
+  }
+  return null;
+}
+// Drag handles: evenly spaced points along the drawn markings, minus any already next to a
+// point placed on that marking. Screen coords.
+function visibleHandles() {
+  if (!(S.fit && S.fit.ok && S.fit.handles && $("showHandles").checked && $("showOverlay").checked)) return [];
+  const out = [];
+  for (const h of S.fit.handles) {
+    const [x, y] = toScreen(h.px);
+    const near = (S.curves[h.marking] || []).some((q) => { const [a, b] = toScreen(q); return Math.hypot(a - x, b - y) < 12; });
+    if (!near) out.push([h.marking, x, y]);
+  }
+  return out;
+}
+function handleHit(x, y) {
+  let best = null, bd = 8;
+  for (const [mid, hx, hy] of visibleHandles()) { const d = Math.hypot(hx - x, hy - y); if (d < bd) { bd = d; best = mid; } }
+  return best;
+}
+function rinkHit(x, y) {
+  return nearest(S.state.landmarks.map((l) => [l.id, ...rinkPx(l.x, l.y)]), x, y, 12);
+}
+
+const tip = $("tip");
+let lastTip = null;
+function showTip(id, e) {
+  lastTip = e;
+  if (!id) { tip.style.display = "none"; return; }
+  const l = LM[id], p = pointInfo(id);
+  let s = `<b>${l.n} · ${l.id}</b><br>${l.kind.replace("_", " ")} · rink (${l.x.toFixed(2)}, ${l.y.toFixed(2)}) m`;
+  if (id in S.points) {
+    const q = S.points[id]; s += `<br>clicked (${q[0].toFixed(1)}, ${q[1].toFixed(1)}) px`;
+    if (p) s += `<br>error ${p.residual_px.toFixed(1)} px · ${p.residual_m.toFixed(2)} m${p.outlier ? " · <span style='color:" + C.bad + "'>outlier</span>" : ""}`;
+    if (S.loo[id] != null) s += `<br>leave-one-out ${S.loo[id].toFixed(2)} m`;
+    s += `<br>weight ${fmtW(wOf(id))}`;
+  } else s += "<br>not placed";
+  tip.innerHTML = s; tip.style.display = "block";
+  tip.style.left = Math.min(e.clientX + 14, innerWidth - 330) + "px"; tip.style.top = (e.clientY + 14) + "px";
+}
+
+// Camera: wheel zoom, drag to pan, drag a point to move it, click to place/select.
+let drag = null;
+cam.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const r = cam.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  const [ix, iy] = toImage(x, y), f = Math.exp(-e.deltaY * 0.0015);
+  S.view.s = Math.min(40, Math.max(0.05, S.view.s * f));
+  S.view.ox = x - ix * S.view.s; S.view.oy = y - iy * S.view.s;
+  drawCam();
+}, { passive: false });
+
+cam.addEventListener("mousedown", (e) => {
+  const r = cam.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  const hit = camHits(x, y), ch = hit && hit.placed ? null : curveHit(x, y);
+  const hh = hit || ch ? null : handleHit(x, y);
+  // placed landmarks and hollow (predicted) ones can both be dragged; dragging a hollow one places it
+  drag = { x0: x, y0: y, ox: S.view.ox, oy: S.view.oy, moved: false, pointId: hit ? hit.id : null, hit, curve: ch, handle: hh };
+});
+window.addEventListener("mousemove", (e) => {
+  const r = cam.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  if (drag) {
+    if (Math.hypot(x - drag.x0, y - drag.y0) > 4) drag.moved = true;
+    if (!drag.moved) return;
+    if (drag.handle && !drag.curve) {  // pulling a handle off the line makes it a point on that marking
+      const arr = (S.curves[drag.handle] = S.curves[drag.handle] || []);
+      arr.push(toImage(x, y)); drag.curve = [drag.handle, arr.length - 1];
+    }
+    if (drag.pointId) { S.points[drag.pointId] = toImage(x, y); S.active = drag.pointId; drawAll(); }
+    else if (drag.curve) {
+      const arr = S.curves[drag.curve[0]], old = arr[drag.curve[1]];
+      arr[drag.curve[1]] = old.length > 2 ? [...toImage(x, y), old[2]] : toImage(x, y);
+      S.curveSel = drag.curve; drawAll();
+    }
+    else { $("camPane").classList.add("panning"); S.view.ox = drag.ox + x - drag.x0; S.view.oy = drag.oy + y - drag.y0; drawCam(); }
+    return;
+  }
+  if (e.target === cam) {
+    const hit = camHits(x, y), id = hit ? hit.id : null;
+    if (id !== S.hover) { S.hover = id; drawAll(); }
+    showTip(id, e);
+  } else if (e.target === rink) {
+    const rr = rink.getBoundingClientRect(), id = rinkHit(e.clientX - rr.left, e.clientY - rr.top);
+    if (id !== S.hover) { S.hover = id; drawAll(); }
+    showTip(id, e);
+  } else if (S.hover && !e.target.closest("tr")) { S.hover = null; showTip(null); drawAll(); }
+});
+window.addEventListener("mouseup", (e) => {
+  if (!drag) return;
+  const d = drag; drag = null; $("camPane").classList.remove("panning");
+  if (d.moved) {
+    if (d.pointId) setPoint(d.pointId, S.points[d.pointId]);
+    else if (d.curve) { S.loo = {}; scheduleFit(); renderAll(); }
+    return;
+  }
+  // a click
+  const r = cam.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  if (S.marking) {
+    if (d.curve && d.curve[0] === S.marking) { S.curveSel = d.curve; renderHint(); drawAll(); return; }
+    const [ix, iy] = toImage(x, y), [w, h] = S.state.image_size;
+    if (ix < 0 || iy < 0 || ix > w || iy > h) return;
+    (S.curves[S.marking] = S.curves[S.marking] || []).push([ix, iy]);
+    S.loo = {}; scheduleFit(); renderAll(); return;
+  }
+  if (d.curve) { S.curveSel = d.curve; S.active = null; renderRows(); renderHint(); drawAll(); return; }
+  if (d.handle) { setMarking(d.handle); return; }
+  S.curveSel = null;
+  if (S.active && !(S.active in S.points)) {
+    const [ix, iy] = toImage(x, y), [w, h] = S.state.image_size;
+    if (ix < 0 || iy < 0 || ix > w || iy > h) return;
+    const id = S.active; S.active = null; setPoint(id, [ix, iy]); return;
+  }
+  setActive(d.hit ? d.hit.id : null);
+});
+cam.addEventListener("dblclick", () => { fitView(); drawCam(); });
+
+rink.addEventListener("click", (e) => {
+  const r = rink.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  const id = rinkHit(x, y);
+  if (id) { setActive(id !== S.active ? id : null); return; }
+  const mid = rinkMarkingHit(x, y);
+  if (mid) { setMarking(mid !== S.marking ? mid : null); return; }
+  S.marking = null; setActive(null);
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); undo(); return; }
+  if (e.key === "Escape") { S.curveSel = null; S.marking = null; setActive(null); return; }
+  if (S.curveSel && (e.key === "Delete" || e.key === "Backspace")) { e.preventDefault(); removeCurvePoint(...S.curveSel); return; }
+  if (!S.active || !(S.active in S.points)) return;
+  if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); removePoint(S.active); return; }
+  const step = e.shiftKey ? 0.2 : 1, d = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+  if (d) { e.preventDefault(); const p = S.points[S.active]; setPoint(S.active, [p[0] + d[0], p[1] + d[1]]); }
+});
+
+// ---------------------------------------------------------------- controls
+$("modeQuality").onclick = () => { S.mode = "quality"; $("modeQuality").classList.add("on"); $("modeType").classList.remove("on"); renderAll(); };
+$("modeType").onclick = () => { S.mode = "type"; $("modeType").classList.add("on"); $("modeQuality").classList.remove("on"); renderAll(); };
+for (const id of ["showOverlay", "showGrid", "showPred", "showLabels", "showHandles"]) $(id).onchange = drawAll;
+$("dist").onchange = () => { S.loo = {}; scheduleFit(0); };
+$("warp").onchange = () => { S.loo = {}; scheduleFit(0); };
+function fitBody() {
+  return { points: S.points, curves: S.curves, weights: S.weights, curve_weight: curveW(),
+           distortion: $("dist").value, ...warpOpt() };
+}
+function warpOpt() {
+  const v = $("warp").value;
+  return { warp: v !== "off", warp_smooth: (v === "off" || v === "auto") ? null : Number(v) };
+}
+$("btnUndo").onclick = undo;
+$("wSel").oninput = () => {
+  const t = selTarget(); if (!t) return;
+  setSelWeight(t, Math.pow(10, Number($("wSel").value))); $("wVal").textContent = fmtW(selWeight(t)); drawAll();
+};
+$("wSel").onchange = () => { S.loo = {}; scheduleFit(0); $("wSel").blur(); };
+$("cw").oninput = () => { $("cwVal").textContent = fmtW(curveW()); drawAll(); };
+$("cw").onchange = () => { S.loo = {}; scheduleFit(0); $("cw").blur(); };
+$("reset").onchange = () => {
+  const v = $("reset").value; $("reset").value = "";
+  if (v === "view") { fitView(); drawCam(); return; }
+  const n = v === "all" ? Object.keys(S.points).length + nCurvePts() : nCurvePts();
+  if (!n) return;
+  const what = v === "all" ? `all ${n} points` : `all ${n} points along markings`;
+  if (!confirm(`Clear ${what}? Undo brings them back.`)) return;
+  if (v === "all") { S.points = {}; S.weights = {}; }
+  S.curves = {}; S.active = null; S.curveSel = null; S.marking = null; S.loo = {};
+  scheduleFit(0); renderAll();
+};
+$("btnLoo").onclick = async () => {
+  const b = $("btnLoo"); b.disabled = true; b.textContent = "Computing…";
+  try { await runFit(true); } finally { b.disabled = false; b.textContent = "Leave-one-out"; }
+};
+$("btnSave").onclick = async () => {
+  const b = $("btnSave"); b.disabled = true; b.textContent = "Saving…";
+  try {
+    const r = await post("/api/save", fitBody());
+    const s = r.stats;
+    toast(`Saved <b>${r.path}</b><br>${s.n_points} points · fit ${fmt(s.rms_px, 2)} px / ${fmt(s.rms_m, 2)} m rms · leave-one-out ${fmt(s.loo_rms_m, 2)} m rms`);
+  } catch (e) { toast("Save failed: " + e.message); }
+  finally { b.disabled = false; b.textContent = "Accept & save"; }
+};
+$("btnExport").onclick = () => {
+  const a = cam, b = rink, out = document.createElement("canvas");
+  const sc = a.height / b.height;
+  out.width = a.width + Math.round(b.width * sc); out.height = a.height;
+  const ctx = out.getContext("2d");
+  ctx.drawImage(a, 0, 0); ctx.drawImage(b, a.width, 0, b.width * sc, b.height * sc);
+  const link = document.createElement("a");
+  link.download = "rink_calibration.png"; link.href = out.toDataURL("image/png"); link.click();
+};
+
+let toastTimer = null;
+function toast(html) {
+  const t = $("toast"); t.innerHTML = html; t.style.display = "block";
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.style.display = "none"), 7000);
+}
+
+window.addEventListener("resize", () => { if (S.state) { fitView(); drawAll(); } });
+
+// ---------------------------------------------------------------- boot
+(async function boot() {
+  const st = await (await fetch("/api/state")).json();
+  S.state = st; S.points = st.points || {}; S.curves = st.curves || {}; S.weights = st.weights || {};
+  $("cw").value = Math.log10(st.curve_weight || 1); $("cwVal").textContent = fmtW(st.curve_weight || 1);
+  for (const l of st.landmarks) LM[l.id] = l;
+  for (const m of st.markings) MK[m.id] = m;
+  const sel = $("dist");
+  for (const d of st.distortions) { const o = document.createElement("option"); o.value = o.textContent = d; sel.appendChild(o); }
+  sel.value = st.distortion;
+  $("warp").value = !st.warp ? "off" : (st.warp_smooth == null ? "auto" : String(st.warp_smooth));
+  if (!$("warp").value) $("warp").value = "auto";
+  document.title = "Rink Calibration";
+  const img = new Image();
+  img.onload = () => { S.img = img; fitView(); renderAll(); };
+  img.src = "/frame.jpg";
+  fitView(); renderAll();
+  lastSnap = snapshot();
+  runFit(false);
+})();
+</script>
+</body>
+</html>

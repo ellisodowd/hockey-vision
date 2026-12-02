@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from rink import geometry as g
-from rink.calibrate import CameraModel, RinkCalibration, calibrate, fit_camera, foot_points
+from rink.calibrate import CameraModel, RinkCalibration, calibrate, fit_camera, foot_points, marking_polys
 from rink.draw import RinkCanvas, overlay_template, render_rink
 
 SIZE = (3840, 1920)
@@ -220,3 +220,54 @@ def test_render_and_overlay_run():
     frame = np.zeros((SIZE[1], SIZE[0], 3), np.uint8)
     out = overlay_template(frame, m, points=clicks(m, ALL_IDS[:5]))
     assert out.shape == frame.shape and out.any()
+
+
+def test_fit_aspect_stays_bounded():
+    """Fitting pixel aspect must not collapse it toward 0 (it used to reach 0.01)."""
+    m = synth_camera()
+    cal = calibrate(clicks(m, noise_px=1.0), SIZE, leave_one_out=False, fit_aspect=True)
+    assert 1 / 1.5 - 1e-9 <= cal.model.aspect <= 1.5 + 1e-9
+    xy = random_ice_points()
+    err = np.linalg.norm(cal.image_to_rink(m.rink_to_image(xy)) - xy, axis=1)
+    assert np.median(err) < 0.1
+
+
+def test_points_along_markings_constrain_the_fit():
+    """4 landmarks alone can't fit a lens; adding points along circles and lines makes it work."""
+    m = synth_camera()
+    ids = ["center_dot", "end_dot_L_far", "end_dot_R_far", "nz_dot_L_near", "nz_dot_R_near"]
+    rng = np.random.default_rng(5)
+    curves = {}
+    for mid in ("end_circle_L_near", "end_circle_R_near", "center_circle", "blue_line_L", "blue_line_R", "goal_line_L"):
+        pl = np.vstack(marking_polys(mid))
+        sample = pl[rng.choice(len(pl), 6, replace=False)]
+        px = m.rink_to_image(sample)
+        curves[mid] = [tuple(p) for p in px[np.isfinite(px).all(1)] + rng.normal(0, 0.5, (np.isfinite(px).all(1).sum(), 2))]
+    cal = calibrate(clicks(m, ids, noise_px=0.5), SIZE, leave_one_out=False, curve_points=curves)
+    assert cal.stats["n_curve_points"] > 20 and cal.stats["curve_rms_px"] < 3
+    xy = random_ice_points()
+    err = np.linalg.norm(cal.image_to_rink(m.rink_to_image(xy)) - xy, axis=1)
+    assert np.median(err) < 0.15, np.median(err)
+
+
+def test_weights_pull_the_fit_toward_heavier_points(tmp_path):
+    m = synth_camera()
+    ids = [i for i in ALL_IDS if not i.startswith("hash")]
+    pts = clicks(m, ids, noise_px=0.3)
+    pts["nz_dot_R_near"] = (pts["nz_dot_R_near"][0] + 6, pts["nz_dot_R_near"][1] + 4)  # a click 7 px off
+    res = {}
+    for w in (0.2, 1.0, 10.0):
+        cal = calibrate(pts, SIZE, distortion="k1k2", leave_one_out=False, weights={"nz_dot_R_near": w})
+        res[w] = next(p.residual_px for p in cal.points if p.id == "nz_dot_R_near")
+    assert res[0.2] > res[1.0] > res[10.0]
+    # curve points take (x, y, w); weights are saved and loaded back
+    circle = marking_polys("center_circle")[0][::20]
+    curve = [list(q) + [3.0] for q in m.rink_to_image(circle)]
+    cal = calibrate(pts, SIZE, distortion="k1k2", leave_one_out=False, weights={"center_dot": 2.0},
+                    curve_points={"center_circle": curve}, curve_weight=0.5)
+    cal.save(tmp_path / "c.json")
+    back = RinkCalibration.load(tmp_path / "c.json")
+    assert next(p.weight for p in back.points if p.id == "center_dot") == 2.0
+    assert all(c.weight == 3.0 for c in back.curve_points) and back.curve_weight == 0.5
+    with pytest.raises(ValueError):
+        calibrate(pts, SIZE, weights={"center_dot": 0.0})

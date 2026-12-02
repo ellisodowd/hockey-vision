@@ -101,7 +101,7 @@ def render_rink(
     return img
 
 
-def _densify(pl: np.ndarray, step_m: float) -> np.ndarray:
+def densify(pl: np.ndarray, step_m: float) -> np.ndarray:
     """Resample a polyline so straight segments bend correctly once distorted."""
     out = [pl[0]]
     for a, b in zip(pl[:-1], pl[1:]):
@@ -125,7 +125,7 @@ def overlay_template(
     for m in geometry.MARKINGS:
         for pl in m.polylines:
             closed = m.closed and not m.filled
-            dense = _densify(np.vstack([pl, pl[:1]]) if closed else pl, 0.25)
+            dense = densify(np.vstack([pl, pl[:1]]) if closed else pl, 0.25)
             _poly(over, model.rink_to_image(dense), COLORS[m.color], thickness, False, False)
     img = cv2.addWeighted(over, alpha, frame, 1 - alpha, 0)
     if points:
