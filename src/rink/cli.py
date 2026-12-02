@@ -142,11 +142,14 @@ def project(
     seconds: Optional[float] = typer.Option(None, "--seconds", help="Render only this many seconds from --start."),
     width: int = typer.Option(1600, "--width", help="Rendered video width (px)."),
     smooth: int = typer.Option(7, "--smooth", help="Moving-average window (frames) for rink positions; 1 = off."),
+    hold: float = typer.Option(3.0, "--hold", min=0.0, help="Seconds a hidden player stays on the rink (hollow dot); 0 = off."),
 ) -> None:
     """Put an hv-track run on the rink: writes <seq>.rink.csv (rink meters per box, with team and
-    number) and, with --video, <seq>.rink.mp4 (camera above, top-down rink below)."""
+    number), <seq>.players.csv (every player in every frame, with hidden players filled in) and,
+    with --video, <seq>.rink.mp4 (camera above, top-down rink below)."""
     from rink.calibrate import RinkCalibration
-    from rink.project import Style, project_run, read_ids, read_mot, render_video, team_colors_from_summary
+    from rink.project import (LinkConfig, Style, build_players, project_run, read_ids, read_mot, render_video,
+                              team_colors_from_summary)
 
     if not run.is_file():
         _fail(f"run not found: {run}")
@@ -162,25 +165,32 @@ def project(
     n_tracks = len(tracks.labels)
     typer.echo(f"{len(tracks.frame)} boxes, {n_tracks} tracks, {tracks.on_ice.mean():.0%} on the ice -> {csv_path}"
                + ("" if ids else "  (no .ids.csv: no teams or numbers)"))
+    summary_path = seq.with_suffix(".json")
+    summary = json.loads(summary_path.read_text()) if summary_path.is_file() else {}
+    fps = float((summary.get("source_info") or {}).get("fps") or 30.0)
+    if video is not None:
+        import cv2
+
+        fps = cv2.VideoCapture(str(video)).get(cv2.CAP_PROP_FPS) or fps
+    first = start or int(tracks.frame.min())
+    last = int(tracks.frame.max())
+    if seconds is not None:
+        last = min(last, first + int(round(seconds * fps)) - 1)
+    players = build_players(tracks, fps, first, last, LinkConfig(hold_s=hold))
+    players_path = csv_path.with_name(csv_path.name.removesuffix(".csv").removesuffix(".rink") + ".players.csv")
+    players.write_csv(players_path)
+    typer.echo(f"{n_tracks} tracks joined into {len(players.info)} players; "
+               f"{(players.state != 'seen').mean():.0%} of player-frames filled in while hidden -> {players_path}")
     if video is None:
         return
     if not video.is_file():
         _fail(f"video not found: {video}")
     style = Style()
-    summary_path = seq.with_suffix(".json")
-    if summary_path.is_file():
-        style.team_colors.update(team_colors_from_summary(json.loads(summary_path.read_text())))
-    first = start or int(tracks.frame.min())
-    last = int(tracks.frame.max())
-    if seconds is not None:
-        import cv2
-
-        fps = cv2.VideoCapture(str(video)).get(cv2.CAP_PROP_FPS) or 30.0
-        last = min(last, first + int(round(seconds * fps)) - 1)
+    style.team_colors.update(team_colors_from_summary(summary))
     stem = csv_path.name.removesuffix(".csv").removesuffix(".rink")
     mp4 = csv_path.with_name(stem + ".rink.mp4")
     typer.echo(f"rendering frames {first}-{last} -> {mp4}")
-    n = render_video(video, tracks, mp4, first, last, width=width, style=style,
+    n = render_video(video, players, cal, mp4, first, last, width=width, style=style,
                      progress=lambda i, total: typer.echo(f"  {i}/{total}"))
     typer.echo(f"wrote {n} frames")
 

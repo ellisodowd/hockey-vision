@@ -93,6 +93,7 @@ hv-game run data\cal_gcu_10_31_away_livebarn.mp4 --from 1:28:00 --to 1:31:00 --r
 
 - `--from` / `--to`: times in the video, `H:MM:SS`. Leave out `--to` for 1 minute.
 - `--rink`: which calibration, any unique part of its name (`hv-game rinks` lists them). If the calibration is named after the video, you can leave it out.
+- `--every`: look at every Nth frame (default **3**). The frames in between are filled in, so the rink video still plays at full speed and smoothly. `--every 1` looks at every frame (about 3x slower).
 
 What it does:
 
@@ -100,23 +101,29 @@ What it does:
 2. **Track** them from frame to frame, so each person keeps an ID.
 3. **Identify**: split the two teams by jersey color and read jersey numbers (Jessica's reader).
 4. **Map to the rink**: take the point where each player's skates touch the ice and convert it to rink meters using the calibration.
-5. **Render** a video: the camera on top, a top-down rink with a dot per player below.
+5. **Keep track of hidden players**: when a player disappears behind someone and comes back (often with a new track ID), the two pieces are joined into one player, as long as nobody could have skated that far that fast and the team and number don't contradict. While they're hidden, a **hollow dot** shows where they probably are. A player who vanishes mid-ice stays as a hollow dot for `--hold` seconds (default 3); one who leaves by the boards (the bench) disappears right away.
+   **Goalies** get extra help, because they rarely leave their crease. When another player covers a goalie's skates, the detected position is pulled toward the top of their crease; a clean, unblocked view is trusted. A hidden goalie stays by the net for up to 15 seconds. A "goalie" the detector finds far from both nets for a whole track is treated as a skater (usually a misclassified player or someone at the bench).
+6. **Render** a video: the camera on top, a top-down rink below, with a filled dot per visible player and a hollow dot per hidden one.
 
 It prints where the output went, by default `out\<video>\<from>-<to>\`:
 
 | File | What's in it |
 |---|---|
 | `<video>.rink.mp4` | camera view above, top-down rink below |
-| `<video>.rink.csv` | for every player in every frame: rink x/y in meters, team, number |
+| `<video>.players.csv` | every player in every frame: rink x/y in meters, `seen` / `hidden` / `held`, team, number. **Use this one for stats.** |
+| `<video>.rink.csv` | raw rink position of every detection (before joining and filling) |
 | `<video>.mp4` | camera view with boxes and track IDs |
 | `<video>.txt`, `.ids.csv`, `.json` | raw tracking output (boxes, identities, run summary) |
 
-Speed on a TITAN Xp: about 11 frames/s for tracking + numbers, plus about 1 minute per minute of video for the rink video. A 3-minute clip takes about 10 minutes.
+Speed on a TITAN Xp with the defaults: tracking and numbers run about as fast as the video plays (1 minute of game takes about 1 minute). Rendering the rink video adds about 3 minutes per minute of game; `--no-video` skips it.
 
 Useful options:
 
 | Option | Effect |
 |---|---|
+| `--every N` | look at every Nth frame (default 3; 1 = all, slower; 5 = faster, rougher) |
+| `--read-every N` | try reading numbers every N video frames (default 3; higher = faster, fewer numbers) |
+| `--hold S` | seconds a hidden player stays on the rink as a hollow dot (default 3; 0 = off) |
 | `--no-numbers` | skip jersey reading (faster; teams still split by color) |
 | `--no-video` | skip the rendered video, only write the CSVs |
 | `--roster roster.json` | only accept numbers on the roster: `{"home": [2, 7, 17], "away": [4, 11]}` |

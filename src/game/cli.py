@@ -1,7 +1,7 @@
 """`hv-game`: run the whole pipeline on part of a game, with sensible defaults.
 
     hv-game run data/game.mp4 --from 1:28:00 --to 1:31:00      # detect, track, read numbers, put on the rink
-    hv-game run data/game.mp4 --from 1:28:00 --to 1:28:30 --rink gcu
+    hv-game run data/game.mp4 --from 1:28:00 --to 1:28:30 --rink gcu --every 1   # every frame (slower)
     hv-game rinks                                               # the saved rink calibrations
     hv-game check                                               # is everything installed and in place?
 
@@ -10,9 +10,15 @@ fine-tuned jersey reader if it's there, and the rink calibration: --rink NAME ma
 calibrations/ by name (any unique part of it, e.g. "gcu"); without --rink it uses the one named
 after the video, if there is one.
 
-Writes to out/<video>/<from>-<to>/: <video>.txt (tracks), .ids.csv (team and number per track),
-.json (summary), .mp4 (annotated camera view), .rink.csv (rink positions) and .rink.mp4
-(camera above, top-down rink below).
+By default it looks at every 3rd frame (--every 3), which is about 3x faster and still smooth:
+players move ~20 cm in 1/10 s, and the frames in between are filled in. Players who get hidden
+behind others stay on the rink as hollow dots for a few seconds (--hold) and are re-joined when
+they reappear, even if the tracker gave them a new id.
+
+Writes to out/<video>/<from>-<to>/: <video>.players.csv (every player in every frame: rink
+position, seen/hidden, team, number), .rink.mp4 (camera above, top-down rink below), .rink.csv
+(raw per-detection rink positions), .txt / .ids.csv / .json (raw tracking output) and .mp4
+(annotated camera view, sampled frames only).
 """
 from __future__ import annotations
 
@@ -100,6 +106,9 @@ def run(
     end: Optional[str] = typer.Option(None, "--to", help="Where to stop, H:MM:SS. Default: 1 minute after --from."),
     rink: Optional[str] = typer.Option(None, "--rink", help="Rink calibration: a name in calibrations/ (any unique part, e.g. 'gcu') or a .json path."),
     out: Optional[Path] = typer.Option(None, "--out", help="Output folder. Default: out/<video>/<from>-<to>/"),
+    every: int = typer.Option(3, "--every", min=1, help="Look at every Nth frame (1 = all). The frames in between are filled in for the rink and video."),
+    read_every: int = typer.Option(3, "--read-every", min=1, help="Try reading a player's number at most every N video frames (lower = more reads, slower). Rounded to a multiple of --every."),
+    hold: float = typer.Option(3.0, "--hold", min=0.0, help="Seconds a hidden player stays on the rink (as a hollow dot) before disappearing; 0 = off."),
     numbers: bool = typer.Option(True, "--numbers/--no-numbers", help="Read jersey numbers (slower). --no-numbers still splits teams by color."),
     video_out: bool = typer.Option(True, "--video/--no-video", help="Render the camera + rink video (the slowest part after detection)."),
     roster: Optional[Path] = typer.Option(None, "--roster", help='JSON {"home": [..], "away": [..]}: only accept these numbers.'),
@@ -130,7 +139,8 @@ def run(
     if roster is not None and not roster.is_file():
         _fail(f"roster not found: {roster}")
 
-    typer.echo(f"video    {video}  {fmt_time(t0)} -> {fmt_time(f1 / fps)}  ({f1 - f0} frames at {fps:.0f} fps)")
+    typer.echo(f"video    {video}  {fmt_time(t0)} -> {fmt_time(f1 / fps)}  ({f1 - f0} frames at {fps:.0f} fps, "
+               f"looking at every {every}{'st' if every == 1 else 'rd' if every == 3 else 'nd' if every == 2 else 'th'})")
     typer.echo(f"rink     {cal_path}")
     typer.echo(f"detector {model}" + ("" if tuned else "  (stock model: no referee class; get the team's weights into models/)"))
     typer.echo(f"numbers  " + (f"PARSeq, fine-tuned ({ocr_w})" if ocr_w else "PARSeq, pretrained" if numbers else "off"))
@@ -144,10 +154,14 @@ def run(
     try:
         s = run_track(
             model_path=model, source=str(video), out_dir=str(out), seq_name=video.stem,
-            imgsz=1280, classes="all" if tuned else "person", start=f0, end=f1,
+            imgsz=1280, classes="all" if tuned else "person", start=f0, end=f1, stride=every,
             save_video=True, video_scale=0.5,
             identify=True, ocr="parseq" if numbers else "none", ocr_weights=str(ocr_w) if ocr_w else None,
             roster=str(roster) if roster else None, teams=True,
+            identity_kwargs=dict(ocr_every=max(1, round(read_every / every)), lock_reads=3, min_read_conf=0.5,
+                                 min_box_h=60.0, lock_weight=1.5, good_box_h=150.0, sharp_ref=0.3,
+                                 recheck_every=max(1, round(90 / every)), recheck_quality=0.6,
+                                 skip_classes="referee"),
         )
     except ValueError as e:
         _fail(str(e))
@@ -156,23 +170,31 @@ def run(
                f"{len(i.get('players', {}))} numbers read, {s['fps']} fps")
 
     from rink.calibrate import RinkCalibration
-    from rink.project import Style, project_run, read_ids, read_mot, render_video, team_colors_from_summary
+    from rink.project import (LinkConfig, Style, build_players, project_run, read_ids, read_mot, render_video,
+                              team_colors_from_summary)
 
     typer.echo("[2/2] putting players on the rink...")
     seq = out / video.stem
-    tracks = project_run(RinkCalibration.load(cal_path), read_mot(seq.with_suffix(".txt")),
-                         read_ids(seq.with_suffix(".ids.csv")))
+    cal = RinkCalibration.load(cal_path)
+    tracks = project_run(cal, read_mot(seq.with_suffix(".txt")), read_ids(seq.with_suffix(".ids.csv")),
+                         smooth_frames=max(7, 2 * every + 1))
     tracks.write_csv(seq.with_suffix(".rink.csv"))
+    players = build_players(tracks, fps, f0 + 1, f1, LinkConfig(hold_s=hold))
+    players.write_csv(seq.with_suffix(".players.csv"))
+    n_tracks = len(tracks.labels)
+    typer.echo(f"      {n_tracks} tracks joined into {len(players.info)} players; "
+               f"{(players.state != 'seen').mean():.0%} of player-frames filled in while hidden")
     if video_out:
         style = Style()
         style.team_colors.update(team_colors_from_summary(json.loads(seq.with_suffix(".json").read_text())))
-        render_video(video, tracks, seq.with_suffix(".rink.mp4"), f0 + 1, f1, style=style,
+        render_video(video, players, cal, seq.with_suffix(".rink.mp4"), f0 + 1, f1, style=style,
                      progress=lambda n, total: typer.echo(f"      video {n}/{total} frames"))
     typer.echo("")
     typer.echo(f"done in {time.time() - t_start:.0f}s. In {out}:")
     if video_out:
         typer.echo(f"  {video.stem}.rink.mp4   camera + top-down rink")
-    typer.echo(f"  {video.stem}.rink.csv   rink position (m), team, number for every player in every frame")
+    typer.echo(f"  {video.stem}.players.csv  every player in every frame: rink x/y (m), seen/hidden, team, number")
+    typer.echo(f"  {video.stem}.rink.csv     raw rink position of every detection")
     typer.echo(f"  {video.stem}.mp4        camera view with boxes and IDs")
     typer.echo(f"  {video.stem}.ids.csv / .txt / .json   raw tracking output")
 
