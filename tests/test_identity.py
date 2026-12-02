@@ -6,7 +6,7 @@ from the crop's center pixel, so "what OCR sees" follows the pixels, not the tra
 import numpy as np
 
 from identify.identity import IdentityConfig, IdentityManager, IdState
-from identify.ocr import CallableOCR, parse_number
+from identify.ocr import CallableOCR, decode_digits, parse_number
 from identify.roster import Roster
 from identify.team import COLOR, WHITE, TeamAssigner, TeamConfig
 from track.base import TrackEvent
@@ -422,3 +422,13 @@ def test_skip_class_ids_resolves_names_and_ignores_missing(capsys):
     assert skip_class_ids(None, names) == ()
     assert skip_class_ids("referee", {0: "person", 32: "sports ball"}) == ()
     assert "no class 'referee'" in capsys.readouterr().out
+
+
+def test_parseq_confidence_is_length_neutral():
+    eos, digits = 0, list(range(1, 11))          # token 0 = end-of-text, tokens 1..10 = "0".."9"
+    one = decode_digits([8, eos, eos], [0.9, 0.9, 0.5], eos, digits)          # "7"
+    two = decode_digits([8, 8, eos, eos], [0.9, 0.9, 0.9, 0.5], eos, digits)  # "77"
+    assert one[0] == "7" and two[0] == "77"
+    assert abs(one[1] - 0.9) < 1e-9 and abs(two[1] - 0.9) < 1e-9  # same per-char certainty, same score
+    assert decode_digits([8, 3, eos], [0.9, 0.4, 0.9], eos, digits)[1] < 0.9  # an unsure digit still lowers it
+    assert decode_digits([8, 8, 8, eos], [0.9] * 4, eos, digits)[0] == "777"  # too long: caller rejects it
