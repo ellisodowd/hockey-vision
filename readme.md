@@ -6,7 +6,18 @@ We use computer vision on Cal Ice Hockey game footage to detect and track player
 
 [Link to proposal](https://docs.google.com/document/d/1lznrHTQNxP61BSuNCkVPr8zvCDYgIEyhROrcDW2ItI0/edit?usp=sharing)
 
-## Setup
+## Quick start
+
+**Step-by-step instructions (setup, calibrating a rink, running a game): [docs/GUIDE.md](docs/GUIDE.md).** In short, on Windows:
+
+```
+powershell -ExecutionPolicy Bypass -File setup.ps1      # once per computer; then open a new terminal
+hv-game check                                           # is everything in place?
+hv-rink verify --video data/game.mp4 --out calibrations/<rink>.json   # once per rink
+hv-game run data/game.mp4 --from 1:28:00 --to 1:31:00 --rink <rink>   # players on the rink
+```
+
+## Setup (Mac/Linux)
 
 ```
 ./setup.sh --no-open      # creates .venv and installs everything (re-run any time; it's quick after the first)
@@ -26,7 +37,8 @@ All commands take `--help`. A bare model name like `yolo26n.pt` is downloaded by
 | `hv-eval` | Score tracks against ground truth (MOTA, IDF1, IDSW, ...). |
 | `hv-seq` | Cut a game video into a SoccerNet-style sequence folder to annotate. |
 | `hv-label` | Sample frames from game videos, label boxes, team, and jersey number in the browser, and export a YOLO dataset. |
-| `hv-rink` | Calibrate a camera to the NHL rink (lens distortion + homography) in the browser, so pixels map to rink meters. |
+| `hv-rink` | Calibrate a camera to the NHL rink (lens distortion + homography) in the browser, so pixels map to rink meters; `hv-rink project` puts a tracking run on the rink. |
+| `hv-game` | The whole pipeline in one command: detect, track, read numbers, put players on the rink, render the video. `hv-game rinks` lists calibrations; `hv-game check` checks the install. |
 
 ```
 # same as the explore notebook: 4 evenly spaced frames

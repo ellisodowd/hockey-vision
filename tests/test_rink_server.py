@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from rink import geometry as g
-from rink.calibrate import RinkCalibration
+from rink.calibrate import RinkCalibration, calibrate
 from rink.server import VerifyApp, make_server
 
 from test_rink import ALL_IDS, SIZE, clicks, synth_camera
@@ -168,3 +168,28 @@ def test_weights_round_trip_through_the_server(server):
     st = again.state()
     assert st["weights"] == {"center_dot": 4.0} and st["curve_weight"] == 0.5
     assert all(q[2] == 2.5 for q in st["curves"]["center_circle"])
+
+
+def test_list_and_load_saved_calibrations(server):
+    base, app, tmp = server
+    m = synth_camera()
+    pts = clicks(m, [i for i in ALL_IDS if not i.startswith("hash")][:14])
+    circle = g.MARKINGS[[x.id for x in g.MARKINGS].index("center_circle")].polylines[0][::20]
+    curves = {"center_circle": m.rink_to_image(circle).round(1).tolist()}
+    post(base + "/api/save", {"points": pts, "curves": curves, "weights": {"center_dot": 3}, "warp": True,
+                              "warp_smooth": 100})
+    # a second rink's calibration in the same folder, made from a different-size frame
+    other = calibrate(clicks(m, ALL_IDS[:12]), SIZE, leave_one_out=False)
+    other.model.image_size = (1920, 960)
+    other.save(tmp / "other_rink.json")
+    (tmp / "junk.json").write_text("{}")
+    lst = json.loads(get(base + "/api/calibrations")[2])
+    names = {c["name"]: c for c in lst}
+    assert set(names) == {"cal.json", "other_rink.json"}  # drafts and non-calibrations are left out
+    assert names["cal.json"]["current"] and names["cal.json"]["same_size"] and names["cal.json"]["warp"]
+    assert not names["other_rink.json"]["same_size"]
+    status, d = post(base + "/api/load", {"name": "cal.json"})
+    assert status == 200 and set(d["points"]) == set(pts) and len(d["curves"]["center_circle"]) == len(circle)
+    assert d["weights"] == {"center_dot": 3.0} and d["warp"] and d["warp_smooth"] == 100
+    for bad in ("../cal.json", "cal.points.json", "nope.json", 5):
+        assert post(base + "/api/load", {"name": bad})[0] == 400

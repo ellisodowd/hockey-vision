@@ -54,6 +54,14 @@
     padding: 5px 8px; font-size: 12px; display: none; z-index: 10; max-width: 320px; }
   #toast { position: fixed; right: 16px; bottom: 16px; background: #0e0f12; border: 1px solid #3a404c; border-radius: 8px;
     padding: 10px 14px; display: none; z-index: 11; max-width: 480px; }
+  #savedDlg { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; z-index: 20;
+    align-items: flex-start; justify-content: center; padding-top: 10vh; }
+  #savedDlg .box { background: var(--panel); border: 1px solid #3a404c; border-radius: 10px; padding: 14px 16px;
+    width: min(900px, calc(100vw - 32px)); max-height: 70vh; overflow: auto; }
+  #savedDlg h2 { font-size: 14px; margin: 0 0 4px; }
+  #savedDlg p { color: var(--dim); margin: 0 0 10px; }
+  #savedDlg tr.cur td:first-child::after { content: " (this page)"; color: var(--dim); }
+  #savedDlg .warn { color: var(--warn); }
   .legend { display: inline-flex; gap: 10px; color: var(--dim); }
   @media (max-width: 900px) {
     main { grid-template-columns: 1fr; grid-template-rows: 55vh 45vh 260px; }
@@ -85,6 +93,7 @@
     <input type="range" id="cw" min="-1" max="1" step="0.05" value="0" style="width:80px"> <b id="cwVal">1.0</b></label>
   <label class="chk" id="wBox" style="display:none" title="How much the selected point counts: 3 = like clicking it three times">selected weight
     <input type="range" id="wSel" min="-1" max="1" step="0.05" value="0" style="width:90px"> <b id="wVal">1.0</b></label>
+  <button id="btnSaved" title="Load the points of a saved calibration to start from or adjust">Saved…</button>
   <button id="btnUndo" title="Undo the last change to points (Ctrl+Z)" disabled>Undo</button>
   <select id="reset" title="Reset">
     <option value="" selected>Reset…</option>
@@ -108,6 +117,14 @@
   </div>
 </main>
 <div id="tip"></div>
+<div id="savedDlg"><div class="box">
+  <h2>Saved calibrations</h2>
+  <p>Load one's points and settings into this page, then adjust them. Nothing on disk changes until you
+    edit or save, and <b>Accept &amp; save</b> still writes to <span id="savedOut"></span>. Undo brings back what you had.</p>
+  <table><thead><tr><th>file</th><th>from</th><th>saved</th><th>points</th><th>along markings</th><th>leave-one-out</th><th>lens</th><th></th></tr></thead>
+    <tbody id="savedRows"></tbody></table>
+  <p style="margin:10px 0 0;text-align:right"><button id="savedClose">Close</button></p>
+</div></div>
 <div id="toast"></div>
 <script>
 "use strict";
@@ -647,6 +664,7 @@ rink.addEventListener("click", (e) => {
 
 window.addEventListener("keydown", (e) => {
   if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
+  if ($("savedDlg").style.display === "flex") { if (e.key === "Escape") $("savedDlg").style.display = "none"; return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); undo(); return; }
   if (e.key === "Escape") { S.curveSel = null; S.marking = null; setActive(null); return; }
   if (S.curveSel && (e.key === "Delete" || e.key === "Backspace")) { e.preventDefault(); removeCurvePoint(...S.curveSel); return; }
@@ -671,6 +689,47 @@ function warpOpt() {
   return { warp: v !== "off", warp_smooth: (v === "off" || v === "auto") ? null : Number(v) };
 }
 $("btnUndo").onclick = undo;
+async function openSaved() {
+  $("savedOut").textContent = S.state.out_path;
+  const tb = $("savedRows"); tb.innerHTML = "<tr><td colspan=8>Loading…</td></tr>";
+  $("savedDlg").style.display = "flex";
+  const list = await (await fetch("/api/calibrations")).json();
+  tb.innerHTML = list.length ? "" : "<tr><td colspan=8>No saved calibrations next to this one yet.</td></tr>";
+  for (const c of list) {
+    const tr = document.createElement("tr");
+    if (c.current) tr.className = "cur";
+    const src = (c.source || "").split(/[\\/]/).pop() + (c.time_s != null ? ` @ ${Math.floor(c.time_s / 60)}:${String(Math.round(c.time_s % 60)).padStart(2, "0")}` : "");
+    const size = c.same_size ? "" : ` <span class="warn" title="Points are in that frame's pixels">${(c.image_size || []).join("×")} frame</span>`;
+    tr.innerHTML = `<td>${c.name}</td><td>${src}${size}</td><td>${(c.saved || "").replace("T", " ").slice(0, 16)}</td>
+      <td>${c.n_points}</td><td>${c.n_curve_points}</td><td>${c.loo_rms_m != null ? c.loo_rms_m.toFixed(2) + " m" : "—"}</td>
+      <td>${c.distortion}${c.warp ? " + warp" : ""}</td><td><button>Load</button></td>`;
+    tr.querySelector("button").onclick = (e) => { e.stopPropagation(); loadSaved(c); };
+    tr.onclick = () => loadSaved(c);
+    tb.appendChild(tr);
+  }
+}
+async function loadSaved(c) {
+  if (!c.same_size && !confirm(`${c.name} was made on a ${c.image_size.join("×")} frame, this one is ${S.state.image_size.join("×")}. Its points are in that frame's pixels, so they will be scaled to fit. Load anyway?`)) return;
+  try {
+    const d = await post("/api/load", { name: c.name });
+    const [sx, sy] = [S.state.image_size[0] / d.image_size[0], S.state.image_size[1] / d.image_size[1]];
+    const sc = (q) => q.length > 2 ? [q[0] * sx, q[1] * sy, q[2]] : [q[0] * sx, q[1] * sy];
+    S.points = Object.fromEntries(Object.entries(d.points).map(([k, q]) => [k, sc(q)]));
+    S.curves = Object.fromEntries(Object.entries(d.curves).map(([k, v]) => [k, v.map(sc)]));
+    S.weights = d.weights || {};
+    S.active = null; S.curveSel = null; S.marking = null; S.loo = {};
+    $("dist").value = d.distortion;
+    $("warp").value = !d.warp ? "off" : (d.warp_smooth == null ? "auto" : String(d.warp_smooth));
+    if (!$("warp").value) $("warp").value = "auto";
+    $("cw").value = Math.log10(d.curve_weight || 1); $("cwVal").textContent = fmtW(d.curve_weight || 1);
+    $("savedDlg").style.display = "none";
+    scheduleFit(0); renderAll();
+    toast(`Loaded <b>${c.name}</b>: ${Object.keys(d.points).length} points, ${nCurvePts()} along markings. Adjust, then Accept &amp; save.`);
+  } catch (e) { toast("Load failed: " + e.message); }
+}
+$("btnSaved").onclick = openSaved;
+$("savedClose").onclick = () => ($("savedDlg").style.display = "none");
+$("savedDlg").onclick = (e) => { if (e.target === $("savedDlg")) $("savedDlg").style.display = "none"; };
 $("wSel").oninput = () => {
   const t = selTarget(); if (!t) return;
   setSelWeight(t, Math.pow(10, Number($("wSel").value))); $("wVal").textContent = fmtW(selWeight(t)); drawAll();

@@ -10,6 +10,8 @@ Routes::
                          "weights": {id: w}, "curve_weight", "distortion", "warp", "warp_smooth", "loo"}
                         -> fit result (see fit())
     POST /api/save      same body -> writes the calibration JSON
+    GET  /api/calibrations          saved calibrations next to the output (name, source, size, accuracy)
+    POST /api/load      {"name"} -> that calibration's points and settings, for the page to adjust
 
 Every fit also writes the points to ``<out>.points.json`` so work survives closing the page.
 """
@@ -88,6 +90,23 @@ def _curve_result(cal: RinkCalibration) -> dict[str, list[dict]]:
     return out
 
 
+def editable(cal: RinkCalibration) -> dict[str, Any]:
+    """What the page edits, from a saved calibration: points, traced points (with their own
+    weight when it isn't 1), landmark weights and fit settings."""
+    curves: dict[str, list[list[float]]] = {}
+    for c in cal.curve_points:
+        curves.setdefault(c.marking, []).append(list(c.px) + ([c.weight] if c.weight != 1 else []))
+    return {
+        "points": {p.id: list(p.px) for p in cal.points},
+        "curves": curves,
+        "weights": {p.id: p.weight for p in cal.points if p.weight != 1},
+        "curve_weight": cal.curve_weight,
+        "distortion": cal.distortion,
+        "warp": cal.model.warp is not None,
+        "warp_smooth": (cal.warp_report or {}).get("smooth") if cal.model.warp is not None else None,
+    }
+
+
 class VerifyApp:
     def __init__(self, frame_bgr: np.ndarray, out_path: str | Path, source: Optional[dict] = None,
                  distortion: str = "k1k2") -> None:
@@ -122,17 +141,61 @@ class VerifyApp:
                 self.curves = {k: [list(q) for q in v] for k, v in d.get("curves", {}).items() if k in MARKING_IDS}
                 return {k: list(v) for k, v in d["points"].items() if k in geometry.LANDMARKS_BY_ID}
             if self.out_path.is_file():
-                cal = RinkCalibration.load(self.out_path)
-                self.distortion = cal.distortion
-                self.warp = {"warp": cal.model.warp is not None, "warp_smooth": cal.stats.get("warp_smooth")}
-                for c in cal.curve_points:
-                    self.curves.setdefault(c.marking, []).append(list(c.px) + ([c.weight] if c.weight != 1 else []))
-                self.weights = {p.id: p.weight for p in cal.points if p.weight != 1}
-                self.curve_weight = cal.curve_weight
-                return {p.id: list(p.px) for p in cal.points}
+                d = editable(RinkCalibration.load(self.out_path))
+                self.distortion, self.curves, self.weights = d["distortion"], d["curves"], d["weights"]
+                self.warp = {"warp": d["warp"], "warp_smooth": d["warp_smooth"]}
+                self.curve_weight = d["curve_weight"]
+                return d["points"]
         except (ValueError, KeyError, json.JSONDecodeError):
             pass
         return {}
+
+    # ------------------------------------------------------------------ saved calibrations
+    def list_calibrations(self) -> list[dict[str, Any]]:
+        """Calibrations saved in the output's folder, newest first."""
+        out = []
+        for path in self.out_path.parent.glob("*.json"):
+            if path.name.endswith(".points.json"):
+                continue
+            try:
+                d = json.loads(path.read_text())
+                if "model" not in d or "points" not in d:
+                    continue
+            except (ValueError, OSError):
+                continue
+            st, meta = d.get("stats", {}), d.get("meta", {})
+            size = d["model"].get("image_size")
+            out.append({
+                "name": path.name,
+                "current": path.resolve() == self.out_path.resolve(),
+                "source": meta.get("video") or meta.get("image") or "",
+                "time_s": meta.get("time_s"),
+                "saved": meta.get("saved_at") or d.get("created"),
+                "image_size": size,
+                "same_size": list(size or []) == [self.w, self.h],
+                "n_points": st.get("n_points", len(d["points"])),
+                "n_curve_points": st.get("n_curve_points", len(d.get("curve_points", []))),
+                "loo_rms_m": st.get("loo_rms_m"),
+                "distortion": d.get("distortion"),
+                "warp": bool(d["model"].get("warp")),
+            })
+        return sorted(out, key=lambda c: c["saved"] or "", reverse=True)
+
+    def load_calibration(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Points and settings of a saved calibration (only from the output's folder). The page
+        takes them as a starting point; nothing changes on disk until the next fit or save."""
+        name = body.get("name")
+        if not isinstance(name, str) or Path(name).name != name or not name.endswith(".json")                 or name.endswith(".points.json"):
+            raise ValueError("name must be a calibration file name from /api/calibrations")
+        path = self.out_path.parent / name
+        if not path.is_file():
+            raise ValueError(f"no saved calibration {name!r}")
+        cal = RinkCalibration.load(path)
+        d = editable(cal)
+        d["name"] = name
+        d["image_size"] = list(cal.model.image_size)
+        d["same_size"] = d["image_size"] == [self.w, self.h]
+        return d
 
     def _write_draft(self) -> None:
         self.draft_path.parent.mkdir(parents=True, exist_ok=True)
@@ -311,6 +374,8 @@ def make_handler(app: VerifyApp):
                 return self._send(app.frame_jpg, "image/jpeg")
             if path == "/api/state":
                 return self._json(app.state())
+            if path == "/api/calibrations":
+                return self._json(app.list_calibrations())
             return self._json({"error": "not found"}, 404)
 
         def do_POST(self):
@@ -320,6 +385,8 @@ def make_handler(app: VerifyApp):
                     return self._json(app.fit(self._body()))
                 if path == "/api/save":
                     return self._json(app.save(self._body()))
+                if path == "/api/load":
+                    return self._json(app.load_calibration(self._body()))
             except (ValueError, KeyError, json.JSONDecodeError) as e:
                 return self._json({"error": str(e)}, 400)
             except Exception as e:  # noqa: BLE001 - report, don't kill the server

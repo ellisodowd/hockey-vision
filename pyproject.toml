@@ -20,6 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 notebook = ["jupyter", "ipykernel", "matplotlib"]
+ocr = ["pytorch_lightning", "timm", "nltk"]
 
 [project.scripts]
 hv-detect = "detect.cli:app"
@@ -29,6 +30,7 @@ hv-seq = "data.cli:app"
 hv-label = "label.cli:app"
 hv-label-mcp = "label.mcp_server:main"
 hv-rink = "rink.cli:app"
+hv-game = "game.cli:app"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
