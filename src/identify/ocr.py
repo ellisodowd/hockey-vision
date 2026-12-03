@@ -6,6 +6,7 @@ downstream. Add a backend by implementing ``read`` and registering it in :func:`
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Protocol, Sequence
@@ -92,8 +93,9 @@ class PARSeqBackend:
 
     Needs ``pip install pytorch_lightning timm nltk``; the first use downloads the hub code and a
     ~90 MB checkpoint into the torch hub cache. Decoding is restricted to digits + end-of-text, but
-    the confidence is the product of each chosen token's probability under the *full* charset, so
-    a crop the model thinks says letters scores low instead of being forced into a confident number.
+    the confidence is the geometric mean of each chosen token's probability under the *full*
+    charset (see :func:`decode_digits`), so a crop the model thinks says letters scores low instead
+    of being forced into a confident number, and 1- and 2-digit reads are scored on equal terms.
 
     The pretrained weights load from ``models/parseq-bb5792a6.pt`` when that file exists, else
     from torch.hub's download. For fine-tuned weights pass ``checkpoint=`` (a state_dict saved from
@@ -146,17 +148,30 @@ class PARSeqBackend:
             choice = keep[probs[:, :, keep].argmax(-1)]             # best allowed token per position
             chosen_p = probs.gather(-1, choice.unsqueeze(-1)).squeeze(-1)
             for toks, ps in zip(choice.tolist(), chosen_p.tolist()):
-                digits, conf = "", 1.0
-                for t, p in zip(toks, ps):
-                    conf *= p
-                    if t == self.eos:
-                        break
-                    digits += str(self.digit_ids.index(t))
-                    if len(digits) > self.max_digits:
-                        break
+                digits, conf = decode_digits(toks, ps, self.eos, self.digit_ids, self.max_digits)
                 n = parse_number(digits, self.max_digits)
-                out.append(OCRRead(n, float(conf)) if n is not None else NO_READ)
+                out.append(OCRRead(n, conf) if n is not None else NO_READ)
         return out
+
+
+def decode_digits(tokens: Sequence[int], probs: Sequence[float], eos: int, digit_ids: Sequence[int],
+                  max_digits: int = 2) -> tuple[str, float]:
+    """Greedy token ids + their probabilities -> (digit string, confidence).
+
+    The confidence is the *geometric mean* of the chosen tokens' probabilities, end-of-text
+    included. A plain product would add one factor < 1 per digit, so "77" would score lower than
+    "7" at the same per-character certainty, biasing votes toward single-digit (often partial) reads.
+    """
+    digits, log_sum, n = "", 0.0, 0
+    for t, p in zip(tokens, probs):
+        log_sum += math.log(max(p, 1e-12))
+        n += 1
+        if t == eos:
+            break
+        digits += str(digit_ids.index(t))
+        if len(digits) > max_digits:
+            break
+    return digits, (math.exp(log_sum / n) if n else 0.0)
 
 
 OCR_BACKENDS = ("none", "easyocr", "parseq")

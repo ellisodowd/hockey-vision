@@ -31,6 +31,15 @@
 * In VERIFY the old number is kept as a prior: ``verify_reads`` agreeing reads re-lock it, while a
   different number has to meet the full lock bar. If two players swapped ids while crossing, each
   re-locks to the other's number, which fixes the swap.
+* Splits (``split``): a track that reads a *different* number in VERIFY, or whose team flips after
+  the team colors are set, has most likely switched players. Its identity ends there and a new one
+  starts under a new output id (``out_id``), so the number locked before the switch stays with the
+  frames before it. Output ids are ``SPLIT_ID_BASE * k + tracker id`` for the k-th split. A recheck
+  that overturns an early misread while LOCKED (no suspicion trigger) still relabels the track.
+* Unique numbers (``unique_numbers``): two tracks on screen at once can't be the same (team,
+  number). When two live tracks are locked to it, the one that locked first keeps it (ties: vote
+  weight) and the other goes to VERIFY; no track can lock a (team, number) that another live track
+  holds.
 
 A player who leaves and comes back long after usually gets a new track id from the tracker, and
 so starts in UNKNOWN. Once it locks, :meth:`IdentityManager.summary` groups all track ids that
@@ -77,11 +86,17 @@ class IdentityConfig:
     recheck_every: int = 30        # processed frames between re-reads of a LOCKED track; 0 = never
     recheck_quality: float = 0.6   # re-read a LOCKED track only on views at least this good
     skip_classes: tuple[int, ...] = ()  # detector class ids never read (e.g. referee); () = no class check
+    split: bool = True             # new output id when a track switches players (see module doc)
+    unique_numbers: bool = True    # a (team, number) held by a live track can't be locked by another
+
+
+SPLIT_ID_BASE = 1_000_000          # output id of a track's k-th split: SPLIT_ID_BASE * k + tracker id
 
 
 @dataclass
 class TrackIdentity:
-    track_id: int
+    track_id: int                  # the tracker's id (what the tracker and team assigner use)
+    out_id: int = -1               # id written to the outputs; differs from track_id after a split
     state: IdState = IdState.UNKNOWN
     number: Optional[int] = None   # locked number, or the prior while in VERIFY
     team: Optional[str] = None
@@ -92,6 +107,8 @@ class TrackIdentity:
     ocr_reads: int = 0
     rechecks: int = 0              # OCR reads made while LOCKED
     cls_n: dict[int, int] = field(default_factory=lambda: defaultdict(int))  # detector class votes
+    locked_at: int = -1            # frame the current number was locked (the unique-number tiebreak)
+    sure_team: Optional[str] = None  # last team the assigner locked for this track (kept through forget)
 
     @property
     def cls(self) -> Optional[int]:
@@ -99,6 +116,10 @@ class TrackIdentity:
         return max(self.cls_n, key=self.cls_n.get) if self.cls_n else None
     vote_w: dict[int, float] = field(default_factory=lambda: defaultdict(float))
     vote_n: dict[int, int] = field(default_factory=lambda: defaultdict(int))
+
+    def __post_init__(self) -> None:
+        if self.out_id < 0:
+            self.out_id = self.track_id
 
     def reset_votes(self) -> None:
         self.vote_w.clear()
@@ -138,7 +159,10 @@ class IdentityManager:
         self.roster = roster or Roster()
         self.teams = teams
         self.cfg = config or IdentityConfig()
-        self.ids: dict[int, TrackIdentity] = {}
+        self.ids: dict[int, TrackIdentity] = {}       # tracker id -> its current identity
+        self.ended: list[TrackIdentity] = []          # identities closed by a split
+        self._splits: dict[int, int] = defaultdict(int)
+        self._held: dict[tuple[str, int], int] = {}   # (team, number) -> tracker id of the live holder
         self.events: list[dict] = []   # (frame, track_id, event, number, detail) log
         self.t = 0                     # processed-frame counter (independent of --stride)
         self.ocr_crops = 0
@@ -146,7 +170,7 @@ class IdentityManager:
 
     # ------------------------------------------------------------------ transitions
     def _log(self, ident: TrackIdentity, event: str, detail: str = "") -> None:
-        self.events.append(dict(frame=self._frame, track_id=ident.track_id, event=event,
+        self.events.append(dict(frame=self._frame, track_id=ident.out_id, event=event,
                                 number=ident.number, detail=detail))
 
     def _suspect(self, ident: TrackIdentity, reason: str) -> None:
@@ -161,6 +185,8 @@ class IdentityManager:
     def _lock(self, ident: TrackIdentity, number: int, share: float, why: str = "") -> None:
         prev_state, prev = ident.state, ident.number
         ident.state, ident.number, ident.reason = IdState.LOCKED, number, ""
+        if number != prev or prev_state != IdState.VERIFY:
+            ident.locked_at = self._frame
         ident.conf = share * ident.vote_w[number] / max(ident.vote_n[number], 1)
         if prev_state == IdState.VERIFY and prev == number:
             self._log(ident, "confirmed")
@@ -168,6 +194,26 @@ class IdentityManager:
             self._log(ident, "reassigned", f"was #{prev}" + (f" ({why})" if why else ""))
         else:
             self._log(ident, "locked")
+
+    def _split(self, ident: TrackIdentity, why: str) -> TrackIdentity:
+        """End ``ident`` (it keeps its out_id and number) and start a new identity on the same track."""
+        tid = ident.track_id
+        self._splits[tid] += 1
+        new = TrackIdentity(tid, out_id=SPLIT_ID_BASE * self._splits[tid] + tid, contested=ident.contested,
+                            last_ocr_t=ident.last_ocr_t)
+        new.cls_n.update(ident.cls_n)
+        self._log(ident, "split", f"-> {new.out_id} ({why})")
+        self.ended.append(ident)
+        self.ids[tid] = new
+        self._log(new, "new", f"split from {ident.out_id} ({why})")
+        return new
+
+    def _blocked(self, ident: TrackIdentity, number: int) -> bool:
+        """Another live track holds (team, number), so ``ident`` may not lock it."""
+        if not self.cfg.unique_numbers or ident.team is None:
+            return False
+        holder = self._held.get((ident.team, number))
+        return holder is not None and holder != ident.track_id
 
     def _class_check(self, ident: TrackIdentity, cls: int) -> None:
         """Move a track in or out of SKIPPED as its majority detector class changes."""
@@ -198,6 +244,8 @@ class IdentityManager:
         ident.vote_w[n] += read.conf * quality
         ident.vote_n[n] += 1
         top, n_top, share = ident.top()
+        if self._blocked(ident, top):
+            return
         if ident.state == IdState.LOCKED:
             # recheck: another number takes over once it outweighs the locked one and would have
             # locked on its own (share is not required: early misreads still hold weight)
@@ -210,7 +258,17 @@ class IdentityManager:
         if ident.state == IdState.VERIFY and top == ident.number and n_top >= cfg.verify_reads:
             self._lock(ident, top, share)
         elif n_top >= cfg.lock_reads and ident.vote_w[top] >= cfg.lock_weight:
-            self._lock(ident, top, share)
+            if cfg.split and ident.state == IdState.VERIFY and ident.number is not None:
+                # a different number after a suspicion trigger: the track switched players
+                new = self._split(ident, f"was #{ident.number}, reads #{top}")
+                new.team = ident.team if self.teams is None else None
+                new.vote_w.update(ident.vote_w)   # votes since the trigger belong to the new player
+                new.vote_n.update(ident.vote_n)
+                if self.teams is not None:
+                    self.teams.forget(ident.track_id)   # its color history may be the old player's
+                self._lock(new, top, share)
+            else:
+                self._lock(ident, top, share)
 
     # ------------------------------------------------------------------ main
     def step(
@@ -236,6 +294,14 @@ class IdentityManager:
             max_iou = ious.max(axis=1)
         else:
             max_iou = np.zeros(len(tracks))
+
+        # live holders of each (team, number), from the state left by the last frame
+        self._held = {}
+        if cfg.unique_numbers:
+            for tid in tids:
+                ident = self.ids.get(tid)
+                if ident is not None and ident.state == IdState.LOCKED and ident.team is not None:
+                    self._held.setdefault((ident.team, ident.number), tid)
 
         # 1) bookkeeping + suspicion triggers
         idents = []
@@ -298,25 +364,34 @@ class IdentityManager:
                     ident.rechecks += 1
                 self._apply_read(ident, read, q)
             self.ocr_crops += len(crops)
+        idents = [self.ids[tid] for tid in tids]   # a split replaced some identities
 
-        # 4) team labels
+        # 4) team labels; a team that flips once the colors are set means a different player
         if self.teams is not None:
             was_set = getattr(self.teams, "is_set", False)
             self.teams.step()
-            if not was_set and getattr(self.teams, "is_set", False):
+            is_set = getattr(self.teams, "is_set", False)
+            if not was_set and is_set:
                 self.events.append(dict(frame=frame_idx, track_id=-1, event="teams_set", number=None,
                                         detail=f"separation={self.teams.separation:.2f}"))
-            for ident in idents:
-                ident.team = self.teams.team_of(ident.track_id)
+            locked_teams = getattr(self.teams, "locked", {})
+            for k, ident in enumerate(idents):
+                team = self.teams.team_of(ident.track_id)
+                sure = locked_teams.get(ident.track_id)   # only confident team calls count for a split
+                if cfg.split and was_set and sure is not None and ident.sure_team not in (None, sure):
+                    ident = idents[k] = self._split(ident, f"team {ident.sure_team} -> {sure}")
+                if sure is not None:
+                    ident.sure_team = sure
+                ident.team = team
 
-        # 5) one (team, number) per live track; the weaker claim goes back to VERIFY
+        # 5) one (team, number) per live track: the first to lock it keeps it, the other goes to VERIFY
         claims: dict[tuple[str, int], list[TrackIdentity]] = defaultdict(list)
         for ident in idents:
             if ident.state == IdState.LOCKED and ident.team is not None:
                 claims[(ident.team, ident.number)].append(ident)
         for group in claims.values():
             if len(group) > 1:
-                group.sort(key=lambda i: i.vote_w.get(i.number, 0.0), reverse=True)
+                group.sort(key=lambda i: (i.locked_at, -i.vote_w.get(i.number, 0.0)))
                 for loser in group[1:]:
                     self._suspect(loser, "duplicate")
 
@@ -324,23 +399,25 @@ class IdentityManager:
 
     # ------------------------------------------------------------------ reporting
     def summary(self) -> dict:
+        every = [*self.ended, *self.ids.values()]
         players: dict[str, list[int]] = defaultdict(list)
-        for ident in self.ids.values():
+        for ident in every:
             if ident.number is not None:
-                players[f"{ident.team or ''}#{ident.number}"].append(ident.track_id)
+                players[f"{ident.team or ''}#{ident.number}"].append(ident.out_id)
         states = defaultdict(int)
         for ident in self.ids.values():
             states[ident.state.value] += 1
         out = {
             "tracks": len(self.ids),
+            "splits": len(self.ended),
             "states": dict(states),
             "ocr_crops": self.ocr_crops,
             "players": {k: sorted(v) for k, v in sorted(players.items())},
             "per_track": {
-                tid: {"state": i.state.value, "number": i.number, "team": i.team, "cls": i.cls,
-                      "conf": round(i.conf, 3), "ocr_reads": i.ocr_reads,
-                      "rechecks": i.rechecks}
-                for tid, i in sorted(self.ids.items())
+                i.out_id: {"state": "ended" if i in self.ended else i.state.value, "number": i.number,
+                           "team": i.team, "cls": i.cls, "conf": round(i.conf, 3), "ocr_reads": i.ocr_reads,
+                           "rechecks": i.rechecks, **({"tracker_id": i.track_id} if i.out_id != i.track_id else {})}
+                for i in sorted(every, key=lambda i: i.out_id)
             },
         }
         if self.teams is not None and hasattr(self.teams, "summary"):

@@ -5,8 +5,8 @@ from the crop's center pixel, so "what OCR sees" follows the pixels, not the tra
 """
 import numpy as np
 
-from identify.identity import IdentityConfig, IdentityManager, IdState
-from identify.ocr import CallableOCR, parse_number
+from identify.identity import SPLIT_ID_BASE, IdentityConfig, IdentityManager, IdState
+from identify.ocr import CallableOCR, decode_digits, parse_number
 from identify.roster import Roster
 from identify.team import COLOR, WHITE, TeamAssigner, TeamConfig
 from track.base import TrackEvent
@@ -88,16 +88,34 @@ def test_ocr_every_throttles():
     assert ocr.calls == 4  # frames 1, 6, 11, 16
 
 
-def test_crossing_with_id_swap_is_repaired():
+SWAP = ([[(1, 100, 17), (2, 600, 22)]] * 5             # both lock
+        + [[(1, 330, 17), (2, 350, 22)]] * 5           # boxes overlap: no OCR, contested
+        + [[(1, 600, 22), (2, 100, 17)]] * 5)          # tracker swapped the ids
+
+
+def test_crossing_with_id_swap_splits_tracks():
     ocr = CountingOCR()
     m = mgr(ocr)
-    before = [[(1, 100, 17), (2, 600, 22)]] * 5          # both lock
-    overlap = [[(1, 330, 17), (2, 350, 22)]] * 5          # boxes overlap: no OCR, contested
-    after = [[(1, 600, 22), (2, 100, 17)]] * 5            # tracker swapped the ids
-    ids = run(m, before + overlap + after)
+    ids = run(m, SWAP)
     by_tid = {i.track_id: i for i in ids}
     assert by_tid[1].number == 22 and by_tid[2].number == 17
     assert all(i.state == IdState.LOCKED for i in ids)
+    # each track's frames before the swap keep their number; after it, a new output id
+    assert by_tid[1].out_id == SPLIT_ID_BASE + 1 and by_tid[2].out_id == SPLIT_ID_BASE + 2
+    kinds = [(e["track_id"], e["event"], e["number"]) for e in m.events]
+    assert (1, "split", 17) in kinds and (SPLIT_ID_BASE + 1, "locked", 22) in kinds
+    assert not any(k == "reassigned" for _, k, _ in kinds)
+    s = m.summary()
+    assert s["splits"] == 2 and s["players"] == {"#17": [1, SPLIT_ID_BASE + 2], "#22": [2, SPLIT_ID_BASE + 1]}
+    assert s["per_track"][1]["state"] == "ended" and s["per_track"][SPLIT_ID_BASE + 1]["tracker_id"] == 1
+
+
+def test_crossing_with_id_swap_relabels_without_split():
+    ocr = CountingOCR()
+    m = mgr(ocr, split=False)
+    ids = run(m, SWAP)
+    by_tid = {i.track_id: i for i in ids}
+    assert by_tid[1].number == 22 and by_tid[2].number == 17 and by_tid[1].out_id == 1
     kinds = [(e["track_id"], e["event"]) for e in m.events]
     assert (1, "verify") in kinds and (1, "reassigned") in kinds
 
@@ -140,15 +158,81 @@ class OneTeam:
     def team_of(self, tid): return "A"
 
 
-def test_duplicate_number_on_same_team():
+def test_number_held_by_a_live_teammate_cant_be_locked():
     ocr = CountingOCR()
     m = IdentityManager(ocr, teams=OneTeam(), config=IdentityConfig(ocr_every=1, **NEUTRAL_QUALITY))
-    # track 1 locks #17 over 6 frames (more vote weight); track 2 appears later also reading 17
+    # track 1 locks #17; track 2 appears later, also reading 17, while track 1 is on screen
+    seq = [[(1, 100, 17)]] * 3 + [[(1, 100, 17), (2, 600, 17)]] * 6
+    ids = run(m, seq)
+    by_tid = {i.track_id: i for i in ids}
+    assert by_tid[1].state == IdState.LOCKED and by_tid[1].number == 17
+    assert by_tid[2].state == IdState.UNKNOWN
+    assert not any(e["track_id"] == 2 and e["event"] == "locked" for e in m.events)
+    # once track 1 is gone, track 2 may take the number
+    ids = run(m, [[(2, 600, 17)]] * 3)
+    assert ids[0].state == IdState.LOCKED and ids[0].number == 17
+
+
+def test_duplicate_number_without_unique_rule_goes_to_verify():
+    ocr = CountingOCR()
+    m = IdentityManager(ocr, teams=OneTeam(),
+                        config=IdentityConfig(ocr_every=1, unique_numbers=False, **NEUTRAL_QUALITY))
     seq = [[(1, 100, 17)]] * 3 + [[(1, 100, 17), (2, 600, 17)]] * 3
     ids = run(m, seq)
     by_tid = {i.track_id: i for i in ids}
     assert by_tid[1].state == IdState.LOCKED
     assert by_tid[2].state == IdState.VERIFY and by_tid[2].reason == "duplicate"
+
+
+class LateTeams:
+    """No team until frame ``at``, then every track is on team A (like colors getting set)."""
+    def __init__(self, at):
+        self.at, self.n = at, 0
+    def observe(self, *a): pass
+    def forget(self, *a): pass
+    def step(self): self.n += 1
+    def team_of(self, tid): return "A" if self.n >= self.at else None
+
+
+def test_first_to_lock_keeps_a_duplicate_number():
+    ocr = CountingOCR()
+    m = IdentityManager(ocr, teams=LateTeams(at=8), config=IdentityConfig(ocr_every=1, **NEUTRAL_QUALITY))
+    # both lock #17 before teams are known (track 2 two frames later); then teams arrive
+    seq = [[(1, 100, 17)]] * 2 + [[(1, 100, 17), (2, 600, 17)]] * 8
+    ids = run(m, seq)
+    by_tid = {i.track_id: i for i in ids}
+    assert by_tid[1].state == IdState.LOCKED
+    assert by_tid[2].state == IdState.VERIFY and by_tid[2].reason == "duplicate"
+
+
+class FlipTeam:
+    """Colors set; the assigner is sure of each track's team, and track 1's flips at frame ``at``."""
+    is_set = True
+    def __init__(self, at):
+        self.at, self.n, self.locked = at, 0, {}
+    def observe(self, *a): pass
+    def forget(self, *a): pass
+    def step(self):
+        self.n += 1
+        self.locked = {1: "W" if self.n < self.at else "C", 2: "C"}
+    def team_of(self, tid): return self.locked.get(tid)
+
+
+def test_team_flip_splits_track():
+    ocr = CountingOCR()
+    m = IdentityManager(ocr, teams=FlipTeam(at=8), config=IdentityConfig(ocr_every=1, **NEUTRAL_QUALITY))
+    ids = run(m, [[(1, 100, 17), (2, 600, 22)]] * 12)
+    by_tid = {i.track_id: i for i in ids}
+    assert by_tid[1].out_id == SPLIT_ID_BASE + 1 and by_tid[1].team == "C" and by_tid[2].out_id == 2
+    ev = [e for e in m.events if e["event"] == "split"]
+    assert len(ev) == 1 and ev[0]["track_id"] == 1 and ev[0]["number"] == 17 and "team W -> C" in ev[0]["detail"]
+
+
+def test_team_flip_split_can_be_turned_off():
+    m = IdentityManager(CountingOCR(), teams=FlipTeam(at=8),
+                        config=IdentityConfig(ocr_every=1, split=False, **NEUTRAL_QUALITY))
+    ids = run(m, [[(1, 100, 17), (2, 600, 22)]] * 12)
+    assert all(i.out_id == i.track_id for i in ids) and not any(e["event"] == "split" for e in m.events)
 
 
 WHITE_LAB = np.array([220, 128, 130])   # white jersey (OpenCV Lab)
@@ -422,3 +506,13 @@ def test_skip_class_ids_resolves_names_and_ignores_missing(capsys):
     assert skip_class_ids(None, names) == ()
     assert skip_class_ids("referee", {0: "person", 32: "sports ball"}) == ()
     assert "no class 'referee'" in capsys.readouterr().out
+
+
+def test_parseq_confidence_is_length_neutral():
+    eos, digits = 0, list(range(1, 11))          # token 0 = end-of-text, tokens 1..10 = "0".."9"
+    one = decode_digits([8, eos, eos], [0.9, 0.9, 0.5], eos, digits)          # "7"
+    two = decode_digits([8, 8, eos, eos], [0.9, 0.9, 0.9, 0.5], eos, digits)  # "77"
+    assert one[0] == "7" and two[0] == "77"
+    assert abs(one[1] - 0.9) < 1e-9 and abs(two[1] - 0.9) < 1e-9  # same per-char certainty, same score
+    assert decode_digits([8, 3, eos], [0.9, 0.4, 0.9], eos, digits)[1] < 0.9  # an unsure digit still lowers it
+    assert decode_digits([8, 8, 8, eos], [0.9] * 4, eos, digits)[0] == "777"  # too long: caller rejects it
