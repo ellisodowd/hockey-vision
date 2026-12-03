@@ -663,7 +663,8 @@ def test_build_web(tmp_path):
     d = build_web(tmp_path / "site", model)
     html = (d / "index.html").read_text()
     assert html.index('src="local.js"') < html.index('"use strict";')
-    assert (d / "local.js").exists() and (d / "model.onnx").read_bytes() == b"onnx"
+    man = json.loads((d / "model.json").read_text())
+    assert (d / "local.js").exists() and b"".join((d / p).read_bytes() for p in man["parts"]) == b"onnx"
 
 def test_prelabel_keeps_detector_class(tmp_path):
     def goalie_detect(frame):

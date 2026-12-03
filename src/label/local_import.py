@@ -23,6 +23,7 @@ from label.sample import check_game_name, merge_game, probe_video
 FORMAT = "hv-label-local/1"
 STATIC = Path(__file__).parent / "static"
 THUMB = (128, 64)
+PART_BYTES = 20 * 1024 * 1024  # model file chunk size, under static hosts' per-file limits
 MATCH_WINDOW = 2   # frames either side of the expected index to compare
 MAX_THUMB_DIFF = 12.0  # mean abs gray difference above which a frame is reported as a poor match
 
@@ -48,7 +49,16 @@ def build_web(out: str | Path, model: str | Path) -> Path:
             from ultralytics import YOLO
             onnx = Path(YOLO(str(model)).export(format="onnx", imgsz=1280, simplify=True, opset=17))
         model = onnx
-    shutil.copy(model, out / "model.onnx")
+    # Static hosts cap file size (Cloudflare Workers: 25 MiB), so ship the model in parts the page joins.
+    for old in out.glob("model.onnx*"):
+        old.unlink()
+    data = model.read_bytes()
+    parts = []
+    for i in range(0, len(data), PART_BYTES):
+        name = f"model.onnx.part{len(parts)}"
+        (out / name).write_bytes(data[i:i + PART_BYTES])
+        parts.append(name)
+    (out / "model.json").write_text(json.dumps({"parts": parts, "bytes": len(data), "source": model.name}))
     return out
 
 

@@ -209,13 +209,25 @@ async function getSession(status){
   await ortLoad;
   ort.env.wasm.wasmPaths = ORT_URL.replace(/[^/]+$/, "");
   status("Downloading the detector (≈40 MB, once)…");
-  const buf = await (await fetch(MODEL_URL)).arrayBuffer();
+  const buf = await fetchModel();
   for(const ep of (navigator.gpu ? ["webgpu", "wasm"] : ["wasm"])){
     try{ session = await ort.InferenceSession.create(buf, {executionProviders: [ep]}); session.ep = ep; break; }
     catch(e){ console.warn("onnxruntime", ep, e); }
   }
   if(!session) throw new Error("couldn't start the detector in this browser");
   return session;
+}
+// The model ships as parts listed in model.json (static hosts cap file size); fall back to model.onnx.
+async function fetchModel(){
+  const get = async u => { const r = await fetch(u); if(!r.ok) throw new Error(`couldn't download ${u} (${r.status})`); return r; };
+  let man = null;
+  try{ const r = await fetch("model.json"); if(r.ok) man = await r.json(); }catch(e){}
+  if(!man) return (await get(MODEL_URL)).arrayBuffer();
+  const bufs = await Promise.all(man.parts.map(async p => new Uint8Array(await (await get(p)).arrayBuffer())));
+  const out = new Uint8Array(man.bytes);
+  let o = 0; for(const b of bufs){ out.set(b, o); o += b.length; }
+  if(o !== man.bytes) throw new Error("the detector download is incomplete; reload the page");
+  return out.buffer;
 }
 // Letterbox to IMGSZ×IMGSZ (gray 114, centered, like Ultralytics), run, decode [1, 4+nc, N], NMS per class.
 async function detect(canvas){
