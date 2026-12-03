@@ -535,7 +535,8 @@ def test_ocr_review_api(tmp_path):
 
     proj, p = _ocr_project(tmp_path)
     httpd = make_server(proj, port=0, data_dir=tmp_path, root=tmp_path,
-                        ocr_detector_factory=lambda w: square_detect)
+                        ocr_detector_factory=lambda w: square_detect,
+                        ocr_reader_factory=lambda ckpt: FakeReader())
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
 
@@ -548,13 +549,14 @@ def test_ocr_review_api(tmp_path):
         assert b"Jersey numbers" in call("GET", "/ocr")
         d = call("GET", "/api/ocr")
         assert d["crops"] == [] and d["frames_waiting"] == 4
-        call("POST", "/api/ocr/generate", {"model": "x.pt", "window_s": 1, "step": 2})
+        call("POST", "/api/ocr/generate", {"model": "x.pt", "window_s": 1, "step": 2, "ocr_model": "parseq-pretrained"})
         for _ in range(100):
             d = call("GET", "/api/ocr")
             if d["job"]["state"] != "running":
                 break
             import time; time.sleep(0.1)
         assert d["job"]["state"] == "done", d["job"]
+        assert all(c["ocr"] == {"model": "parseq-pretrained", "number": "71", "conf": 0.8} for c in d["crops"])
         todo = [c for c in d["crops"] if c["label"] is None]
         r = call("PUT", f"/api/ocr/{todo[0]['id']}", {"label": "17"})
         assert r["crop"]["label"] == "17" and r["summary"]["reviewed"] == 5
@@ -563,3 +565,57 @@ def test_ocr_review_api(tmp_path):
         assert e["crops"] == 5 and (tmp_path / "datasets" / "ocr" / "labels.csv").exists()
     finally:
         httpd.shutdown()
+
+
+def test_prelabel_keeps_detector_class(tmp_path):
+    def goalie_detect(frame):
+        return np.array([[10, 20, 40, 90, 0.9, 1], [50, 20, 80, 90, 0.9, 2]], dtype=np.float32)
+
+    add_video(tmp_path / "proj", make_video(tmp_path / "g.mp4"), "g", n=3, detect=goalie_detect, log=lambda s: None)
+    fr = load_project(tmp_path / "proj")["frames"][0]
+    assert [b["cls"] for b in fr["boxes"]] == ["goalie", "referee"]
+
+
+def test_list_and_resolve_models(tmp_path):
+    from label.models import list_models, resolve_model
+
+    (tmp_path / "models").mkdir()
+    for name in ("models/ft.pt", "models/parseq_ft.pt", "yolo26n.pt"):
+        (tmp_path / name).write_bytes(b"")
+    found = list_models(tmp_path)
+    assert set(found) == {"models/ft.pt", "yolo26n.pt"}  # OCR checkpoints are not detectors
+    assert resolve_model("models/ft.pt", tmp_path) == str(tmp_path / "models" / "ft.pt")
+    assert resolve_model("yolo26s.pt", tmp_path) == "yolo26s.pt"  # Ultralytics downloads bare names
+    with pytest.raises(LabelError):
+        resolve_model("models/missing.pt", tmp_path)
+
+
+class FakeReader:
+    def read(self, crops):
+        from identify.ocr import OCRRead
+
+        return [OCRRead(71, 0.8) for _ in crops]
+
+
+def test_read_numbers_stores_reads_and_exports_them(tmp_path):
+    from label.models import PARSEQ_PRETRAINED, list_ocr_models, resolve_ocr_model
+    from label.ocr import export_ocr, generate_crops, load_ocr, read_numbers
+
+    proj, _ = _ocr_project(tmp_path)
+    generate_crops(proj, window_s=1.0, step=2, min_box_h=10, detector_factory=lambda w: square_detect)
+    n = len(load_ocr(proj)["crops"])
+    assert read_numbers(proj, FakeReader(), "models/parseq_ft.pt") == {"read": n, "with_number": n}
+    assert read_numbers(proj, FakeReader(), "models/parseq_ft.pt")["read"] == 0  # already read by this model
+    assert read_numbers(proj, FakeReader(), PARSEQ_PRETRAINED)["read"] == n      # another model reads again
+    assert {c["ocr"]["number"] for c in load_ocr(proj)["crops"]} == {"71"}
+    export_ocr(proj, tmp_path / "ds")
+    rows = list(csv.DictReader((tmp_path / "ds" / "labels.csv").open()))
+    assert {(r["ocr_number"], r["ocr_conf"]) for r in rows} == {("71", "0.8")}
+
+    (tmp_path / "models").mkdir()
+    for name in ("models/parseq_ft.pt", "models/yolo.pt"):
+        (tmp_path / name).write_bytes(b"")
+    assert list_ocr_models(tmp_path) == ["models/parseq_ft.pt", PARSEQ_PRETRAINED]
+    assert resolve_ocr_model(PARSEQ_PRETRAINED, tmp_path) is None
+    with pytest.raises(LabelError):
+        resolve_ocr_model("models/nope.pt", tmp_path)

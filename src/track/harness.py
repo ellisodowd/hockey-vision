@@ -7,7 +7,7 @@ Output layout (drop-in for ``hv-eval`` and for TrackEval's MOT layout)::
     <out>/<seq>.json     # run summary (incl. timing totals/averages)
     <out>/<seq>.timing.csv  # per-frame ms: read, detect, track, identify, render, total
     <out>/<seq>.ids.csv     # per frame & track: identity state, team, number   (--identify)
-    <out>/<seq>.events.csv  # identity transitions: new/locked/verify/confirmed/reassigned
+    <out>/<seq>.events.csv  # identity transitions: new/locked/verify/confirmed/reassigned/split
 """
 from __future__ import annotations
 
@@ -117,17 +117,20 @@ def run_track(
                 tracks = trk.update(dets, frame)
                 t_trk = clock()
             n_done += 1
-            for x1, y1, x2, y2, tid, s, c in tracks:
-                rows.append((idx + 1, int(tid), x1, y1, x2 - x1, y2 - y1, s, int(c)))
-                ids.add(int(tid))
             labels = None
             if mgr is not None:
                 events = getattr(trk, "last_events", None)
                 idents = mgr.step(idx + 1, frame, tracks, events)
                 labels = [i.label for i in idents]
                 for i in idents:
-                    id_rows.append((idx + 1, i.track_id, i.state.value, i.team or "",
+                    id_rows.append((idx + 1, i.out_id, i.state.value, i.team or "",
                                     "" if i.number is None else i.number, round(i.conf, 3)))
+                if len(tracks) and any(i.out_id != i.track_id for i in idents):
+                    tracks = tracks.copy()   # a split track continues under its new output id
+                    tracks[:, 4] = [i.out_id for i in idents]
+            for x1, y1, x2, y2, tid, s, c in tracks:
+                rows.append((idx + 1, int(tid), x1, y1, x2 - x1, y2 - y1, s, int(c)))
+                ids.add(int(tid))
             t_id = clock()
             if sink:
                 sink.write(draw_tracks(frame, tracks, det.names, extra=labels))
