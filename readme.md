@@ -6,7 +6,18 @@ We use computer vision on Cal Ice Hockey game footage to detect and track player
 
 [Link to proposal](https://docs.google.com/document/d/1lznrHTQNxP61BSuNCkVPr8zvCDYgIEyhROrcDW2ItI0/edit?usp=sharing)
 
-## Setup
+## Quick start
+
+**Step-by-step instructions (setup, calibrating a rink, running a game): [docs/GUIDE.md](docs/GUIDE.md).** In short, on Windows:
+
+```
+powershell -ExecutionPolicy Bypass -File setup.ps1      # once per computer; then open a new terminal
+hv-game check                                           # is everything in place?
+hv-rink verify --video data/game.mp4 --out calibrations/<rink>.json   # once per rink
+hv-game run data/game.mp4 --from 1:28:00 --to 1:31:00 --rink <rink>   # players on the rink
+```
+
+## Setup (Mac/Linux)
 
 ```
 ./setup.sh --no-open      # creates .venv and installs everything (re-run any time; it's quick after the first)
@@ -26,6 +37,8 @@ All commands take `--help`. A bare model name like `yolo26n.pt` is downloaded by
 | `hv-eval` | Score tracks against ground truth (MOTA, IDF1, IDSW, ...). |
 | `hv-seq` | Cut a game video into a SoccerNet-style sequence folder to annotate. |
 | `hv-label` | Sample frames from game videos, label boxes, team, and jersey number in the browser, and export a YOLO dataset. |
+| `hv-rink` | Calibrate a camera to the NHL rink (lens distortion + homography) in the browser, so pixels map to rink meters; `hv-rink project` puts a tracking run on the rink. |
+| `hv-game` | The whole pipeline in one command: detect, track, read numbers, put players on the rink, render the video. `hv-game rinks` lists calibrations; `hv-game check` checks the install. |
 
 ```
 # same as the explore notebook: 4 evenly spaced frames
@@ -38,6 +51,57 @@ hv-track --source data/cal_vs_ucsd_demo_clip.mp4 --out out/track/ul-botsort --tr
 # once ground truth exists
 hv-eval --gt data/tracking/test --pred out/track/bytetrack --out out/eval/bytetrack.json
 ```
+
+## Rink calibration (`hv-rink`)
+
+To put players on a top-down rink we need the mapping from camera pixels to rink meters. The LiveBarn panorama has strong fisheye distortion, so a single homography is off by over a meter at the edges. `src/rink/` fits a radial (division-model) lens correction followed by a homography, from known NHL landmarks (faceoff dots, line/boards intersections, hash marks, posts, trapezoid corners: 47 in all, `src/rink/geometry.py`). The camera is fixed, so this is done once per rink.
+
+```
+hv-rink verify --video data/ucsd_livebarn_11_7.mp4 --time 0:05:00   # writes calibrations/ucsd_livebarn_11_7.json
+hv-rink info calibrations/ucsd_livebarn_11_7.json                     # fit quality, worst points
+```
+
+On the page, click a landmark on the rink diagram (or in the list), then click where it is in the camera frame. Scroll to zoom, drag to pan, double-click to reset the view. After 7 points the fitted rink is drawn over the frame:
+
+- Each landmark has the same number and color in both panels; hover one to highlight it in both.
+- **by fit** colors points green / yellow / red (under 2 px / under 5 px / worse or outlier); **by marking** uses the rink colors.
+- Magenta arrows go from each clicked point to where the fit puts that landmark. Hollow markers are landmarks you haven't placed, at their predicted spot; click one to place it.
+- Drag a point to move it; arrow keys nudge it (Shift for 0.2 px); Delete removes it.
+- Drag a hollow marker straight to where that spot really is to place it.
+- **Points along markings (diamonds):** drag one of the small white squares on a drawn line or circle onto the paint, or click a line/circle on the rink diagram and then click along it in the camera frame. The fit pulls that marking through them without needing to know which exact spot each one is.
+- **Weights:** select a point and use **selected weight** (0.1× to 10×; 3 = like clicking it three times). **diamonds ×** scales all diamonds against the landmarks. Bigger markers mean heavier points.
+- **warp** adds a smooth correction on top of the lens (`src/rink/warp.py`), for stitched panoramas no single lens explains. Smaller numbers are looser; **auto** picks the stiffness by leave-one-out. With the warp on, the lens is fitted to the landmarks only and the warp to everything.
+- **Undo** (Ctrl+Z) steps back through point changes; **Reset…** refits the camera view or clears points.
+- **Leave-one-out** refits once per point without it and reports how far off that point would be: the honest accuracy number. **Accept & save** writes the calibration JSON (computing it too). **Export PNG** saves the side-by-side view.
+
+On the stitched LiveBarn panoramas, the near-boards strip is the hardest part: trace the near circles, goal lines and blue lines down toward the boards. The ice right against the near boards is hidden behind them from this camera.
+
+Points autosave to `<out>.points.json`, so you can close the page and come back. Commit the calibration JSON; everyone uses the same one. In code:
+
+```python
+from rink.calibrate import RinkCalibration
+cal = RinkCalibration.load("calibrations/ucsd_livebarn_11_7.json")
+xy, on_ice = cal.project_boxes(boxes_xyxy)   # foot point of each box -> rink meters, plus an on-ice mask
+```
+
+Rink coordinates are meters with the origin at center ice, `x` along the length (±30.48) and `y` across (±12.95); `+y` is the far side from the camera. Points in the stands or above the horizon come back as off the ice. Automatic detection of the rink markings (so no clicking) is the next step.
+
+### Players on the rink (`hv-rink project`)
+
+Takes an `hv-track` run and a calibration, and maps each box's foot point (bottom-center) to rink meters:
+
+```
+hv-rink project out/run/game.txt --cal calibrations/game.json                       # -> out/run/game.rink.csv
+hv-rink project out/run/game.txt --cal calibrations/game.json --video data/game.mp4 --seconds 30   # + game.rink.mp4
+```
+
+It also writes `<seq>.players.csv`: track pieces joined into players (a player hidden behind others often comes back with a new track id; pieces are joined when the gap is short enough to skate and team/number agree), with every frame filled in, including frames skipped by a frame step. Each row is `frame, player, x_m, y_m, state, cls, team, number, tracks`, where `state` is `seen`, `hidden` (between sightings) or `held` (kept for `--hold` seconds after the last sighting, unless they left by the boards). The video draws hidden players as hollow dots.
+
+Goalies: `project_run` flags boxes whose legs are covered by another box (`occluded` in the CSV), and pulls goalie positions toward the top of their crease with a Gaussian prior: clean views are trusted (0.4 m), occluded ones much less (3 m), against a prior 2.5 m wide around the crease. A goalie-class track whose median position is more than 8 m from both creases is relabeled a skater. A hidden goalie is held for 15 s, settling by the net. The knobs are in `rink.project.GoalieConfig`.
+
+The `.rink.csv` has one row per box: `frame, track_id, cls, x_m, y_m, x_smooth, y_smooth, on_ice, team, number, foot_x, foot_y`. Team and number come from `<seq>.ids.csv` when the run used `--identify`, decided per track so labels don't flicker. `x_smooth, y_smooth` are a 7-frame moving average per track (`--smooth`). The video shows the camera with a ring at each foot point, above the rink with a dot per player (goalies are squares, referees gray) and a one-second trail; team colors come from the run's summary. The mapping costs about 0.3 ms per frame for 25 players, so the detector sets the speed.
+
+Players right against the near boards have their skates hidden behind the boards, so their box bottom (and rink position) is a little off.
 
 ## Labeling data for fine-tuning (`hv-label`)
 
