@@ -74,6 +74,18 @@ python -c "from ultralytics import YOLO; YOLO('yolo26s.pt').train(data='datasets
 
 The keyboard shortcuts are listed in the page's side panel.
 
+### Labeling in the browser, with no install (for outside labelers)
+
+`hv-label build-web` writes `out/web-labeler/`: the same labeling page running entirely in the browser, with the newest detector exported to ONNX for pre-labeling (onnxruntime-web). Upload the folder to any static host (for example, drag it onto Netlify Drop) and send labelers the link plus `docs/labeling-guide.md`.
+
+Labelers pick a game video on their own computer. Frames are sampled, pre-labeled and labeled in the browser; nothing is uploaded. **Send labels → Download labels** saves a small JSON file (labels plus a thumbnail per frame, no images). To add it to your project, run this with your copy of the same video:
+
+```
+hv-label import labels_<game>_<name>.json --video data/<game>.mp4      # --video GAME=PATH if a file has several games
+```
+
+The import finds each frame in the video by its time and checks it against the thumbnail, saves the JPEG, and records who labeled it (`hv-label status` counts done frames per labeler). Only done frames are imported; re-importing skips frames already in the project unless `--overwrite` is given. Anyone with the link can download the model file.
+
 ### Letting an AI agent label (Gemini in Antigravity, via MCP)
 
 An AI agent can do the first pass through the same labeler: no API key, it uses whatever model your agent runs. It sees each frame with the detector's boxes numbered, zooms in on players to read jersey numbers, and submits labels by box number (or removes bench and fan boxes). Its labels show up in the open page within a few seconds, marked **(AI)**. The frames stay *todo* for a person to review and press **Done**.

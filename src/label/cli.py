@@ -46,11 +46,11 @@ def add(
     n: int = typer.Option(200, "--n", help="Number of frames to spread evenly over the video."),
     start: str = typer.Option("0", "--start", help="Start time, seconds or H:MM:SS (skip warmups)."),
     end: Optional[str] = typer.Option(None, "--end", help="End time, seconds or H:MM:SS. Default: end of video."),
-    min_change: float = typer.Option(2.0, "--min-change", help="Skip frames this similar to the previous pick (0 = keep all)."),
-    prelabel: bool = typer.Option(True, "--prelabel/--no-prelabel", help="Pre-fill boxes with YOLO 'person' detections."),
-    model: str = typer.Option("yolo26n.pt", "--model", help="Detector used for pre-labeling."),
+    min_change: float = typer.Option(0.3, "--min-change", help="Skip frames where under this % of pixels changed since the previous pick (0 = keep all)."),
+    prelabel: bool = typer.Option(True, "--prelabel/--no-prelabel", help="Pre-fill boxes with detector boxes."),
+    model: str = typer.Option("", "--model", help="Pre-label detector. Default: newest out/best_v<N>.pt, else yolo26n.pt (COCO person)."),
     conf: float = typer.Option(0.25, "--conf", help="Min detector score for a pre-labeled box."),
-    imgsz: int = typer.Option(1920, "--imgsz", help="Detector input size (use the video width if smaller)."),
+    imgsz: Optional[int] = typer.Option(None, "--imgsz", help="Detector input size. Default: 1280 for fine-tuned models, else the video width up to 1920."),
 ) -> None:
     """Sample frames from a video into the project, optionally pre-labeled by YOLO."""
     from label.sample import add_video
@@ -59,9 +59,11 @@ def add(
         _fail(f"video not found: {video}")
     detect = None
     if prelabel:
-        from detect.detector import Detector
+        from label.sample import default_prelabel_model, prelabel_detector, probe_video
 
-        detect = Detector(model, imgsz=imgsz, conf=conf, classes="person")
+        model = model or default_prelabel_model()
+        typer.echo(f"pre-labeling with {model}")
+        detect = prelabel_detector(model, probe_video(video)["width"], conf=conf, imgsz=imgsz)
     try:
         add_video(project, video, game, n=n, start_s=parse_time(start),
                   end_s=parse_time(end) if end else None, min_change=min_change,
@@ -113,6 +115,10 @@ def status(project: Path = typer.Option(DEFAULT_PROJECT, "--project")) -> None:
     typer.echo(f"{p['done']}/{p['total']} frames done" + (f" ({p['removed']} removed)" if p["removed"] else ""))
     for game, g in sorted(p["by_game"].items()):
         typer.echo(f"  {game}: {g['done']}/{g['total']}")
+    if p["by_labeler"]:
+        typer.echo("Done frames by labeler:")
+        for who, n in sorted(p["by_labeler"].items(), key=lambda kv: -kv[1]):
+            typer.echo(f"  {who}: {n}")
     waiting = sum(1 for f in proj["frames"] if f["status"] == "todo" and "autolabel" in f)
     a = ai_agreement(proj)
     if waiting or a["boxes"]:
@@ -213,6 +219,50 @@ def export(
     warning = check_dataset(s)
     if warning:
         typer.echo(f"warning: {warning}", err=True)
+
+
+@app.command("build-web")
+def build_web_cmd(
+    out: Path = typer.Option(Path("out/web-labeler"), "--out", help="Folder to upload to a static host."),
+    model: Optional[Path] = typer.Option(None, "--model", help="Detector .pt or .onnx. Default: the newest out/best_v<N>.pt."),
+) -> None:
+    """Build the in-browser labeler: a static site labelers open with no install. Upload the folder anywhere."""
+    from label.local_import import build_web
+    from label.sample import default_prelabel_model
+
+    m = model or Path(default_prelabel_model())
+    try:
+        d = build_web(out, m)
+    except LabelError as e:
+        _fail(str(e))
+    typer.echo(f"wrote {d}/ (detector: {m.name}). Upload the folder to a static host, e.g. drag it onto app.netlify.com/drop.")
+    typer.echo("Test locally first: python -m http.server -d " + str(d) + " 8800, then open http://localhost:8800")
+
+
+@app.command("import")
+def import_cmd(
+    labels: list[Path] = typer.Argument(..., help="Labels file(s) downloaded from the in-browser labeler."),
+    video: list[str] = typer.Option(..., "--video", help="The game video, or GAME=PATH when a file has several games (repeatable)."),
+    project: Path = typer.Option(DEFAULT_PROJECT, "--project"),
+    include_todo: bool = typer.Option(False, "--include-todo", help="Also import frames not marked done."),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Replace frames already in the project."),
+) -> None:
+    """Add labels made in the in-browser labeler to the project, taking the frames from your copy of the video."""
+    from label.local_import import import_labels
+
+    vids: dict[Optional[str], str] = {}
+    for v in video:
+        game, sep, path = v.partition("=")
+        if sep and not Path(v).exists():
+            vids[game] = path
+        else:
+            vids[None] = v
+    try:
+        for f in labels:
+            s = import_labels(f, project, vids, include_todo=include_todo, overwrite=overwrite, log=typer.echo)
+            typer.echo(f"{f.name}: labeler {s['labeler'] or '(unnamed)'}")
+    except (LabelError, OSError, ValueError) as e:
+        _fail(str(e))
 
 
 if __name__ == "__main__":

@@ -57,11 +57,10 @@ CHUNK = 1 << 20
 _ID = r"([A-Za-z0-9_\-]+)"
 
 
-def _default_detector_factory(width: int):
-    from detect.detector import Detector
+def _default_detector_factory(width: int, model: str = "yolo26n.pt"):
+    from label.sample import prelabel_detector
 
-    imgsz = min(1920, max(320, (width + 31) // 32 * 32))
-    return Detector("yolo26n.pt", imgsz=imgsz, conf=0.25, classes="person")
+    return prelabel_detector(model, width)
 
 
 class Job:
@@ -91,6 +90,7 @@ class LabelApp:
         root: str | Path = ".",
         detector_factory: Callable[[int], Any] = _default_detector_factory,
         ocr_detector_factory: Optional[Callable[[int], Any]] = None,
+        prelabel_model: Optional[str] = None,
     ) -> None:
         self.dir = Path(project_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -100,6 +100,11 @@ class LabelApp:
         self.project = load_project(self.dir)
         self.jobs: dict[str, Job] = {}
         self.job_lock = threading.Lock()  # one add-game job at a time (it uses the GPU)
+        from label.sample import default_prelabel_model
+
+        self.prelabel_model = prelabel_model or default_prelabel_model(self.root)
+        if detector_factory is _default_detector_factory:
+            detector_factory = lambda width: _default_detector_factory(width, self.prelabel_model)  # noqa: E731
         self.detector_factory = detector_factory
         self._detectors: dict[int, Any] = {}
         self._probe_cache: dict[tuple[str, float], dict] = {}
@@ -119,11 +124,13 @@ class LabelApp:
         return {"classes": p["classes"], "teams": TEAMS, "visibility": VISIBILITY, "videos": videos,
                 "frames": p["frames"], "progress": progress(p), "project_dir": str(self.dir),
                 "busy": any(j.state in ACTIVE for j in self.jobs.values()),
-                "ai": ai_agreement(p), "rev": self.rev}
+                "ai": ai_agreement(p), "rev": self.rev, "prelabel_model": self.prelabel_model}
 
-    def save_frame(self, frame_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    def save_frame(self, frame_id: str, body: dict[str, Any], labeler: Optional[str] = None) -> dict[str, Any]:
+        """labeler: the signed-in email from Cloudflare Access when hosted, else the name typed in the page."""
+        name = (labeler or str(body.get("labeler") or "")).strip()[:80] or None
         with self.lock:
-            fr = update_frame(self.project, frame_id, body.get("boxes", []), body.get("status", "todo"))
+            fr = update_frame(self.project, frame_id, body.get("boxes", []), body.get("status", "todo"), name)
             save_project(self.dir, self.project)
             self.rev += 1
             return {"frame": fr, "progress": progress(self.project), "rev": self.rev}
@@ -504,7 +511,8 @@ def make_handler(app: LabelApp):
             if not m:
                 return self._error(404, "not found")
             try:
-                return self._json(app.save_frame(m.group(1), self._body()))
+                email = self.headers.get("Cf-Access-Authenticated-User-Email")
+                return self._json(app.save_frame(m.group(1), self._body(), labeler=email))
             except (LabelError, json.JSONDecodeError) as e:
                 return self._error(400, str(e))
 
