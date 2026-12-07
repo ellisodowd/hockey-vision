@@ -36,6 +36,12 @@
   starts under a new output id (``out_id``), so the number locked before the switch stays with the
   frames before it. Output ids are ``SPLIT_ID_BASE * k + tracker id`` for the k-th split. A recheck
   that overturns an early misread while LOCKED (no suspicion trigger) still relabels the track.
+* Temporal support (``lock_span``, ``change_span``): a number's reads must span ``lock_span``
+  processed frames before it locks, and ``change_span`` before it replaces an established number
+  (a split in VERIFY or a recheck reassignment while LOCKED). Confident misreads are right about
+  their one view (a hidden digit, a fold: 77 seen as 7) but come as one- or two-read blips, while
+  the real number keeps coming back, so a blip can't relabel or split a player. Re-confirming the
+  prior number in VERIFY is exempt.
 * Unique numbers (``unique_numbers``): two tracks on screen at once can't be the same (team,
   number). When two live tracks are locked to it, the one that locked first keeps it (ties: vote
   weight) and the other goes to VERIFY; no track can lock a (team, number) that another live track
@@ -88,6 +94,8 @@ class IdentityConfig:
     skip_classes: tuple[int, ...] = ()  # detector class ids never read (e.g. referee); () = no class check
     split: bool = True             # new output id when a track switches players (see module doc)
     unique_numbers: bool = True    # a (team, number) held by a live track can't be locked by another
+    lock_span: int = 10            # processed frames a number's reads must span to lock from UNKNOWN; 0 = off
+    change_span: int = 30          # ... to replace an established number (VERIFY split, LOCKED recheck); 0 = off
 
 
 SPLIT_ID_BASE = 1_000_000          # output id of a track's k-th split: SPLIT_ID_BASE * k + tracker id
@@ -116,6 +124,8 @@ class TrackIdentity:
         return max(self.cls_n, key=self.cls_n.get) if self.cls_n else None
     vote_w: dict[int, float] = field(default_factory=lambda: defaultdict(float))
     vote_n: dict[int, int] = field(default_factory=lambda: defaultdict(int))
+    vote_first: dict[int, int] = field(default_factory=dict)   # number -> processed frame of its first read
+    vote_last: dict[int, int] = field(default_factory=dict)    # number -> processed frame of its latest read
 
     def __post_init__(self) -> None:
         if self.out_id < 0:
@@ -124,6 +134,12 @@ class TrackIdentity:
     def reset_votes(self) -> None:
         self.vote_w.clear()
         self.vote_n.clear()
+        self.vote_first.clear()
+        self.vote_last.clear()
+
+    def span(self, number: int) -> int:
+        """Processed frames between the first and latest read of ``number`` since the votes were reset."""
+        return self.vote_last.get(number, 0) - self.vote_first.get(number, 0)
 
     def top(self) -> tuple[Optional[int], int, float]:
         """(number, n_reads, share of vote weight) for the current leader."""
@@ -243,9 +259,19 @@ class IdentityManager:
             return
         ident.vote_w[n] += read.conf * quality
         ident.vote_n[n] += 1
+        ident.vote_first.setdefault(n, self.t)
+        ident.vote_last[n] = self.t
         top, n_top, share = ident.top()
         if self._blocked(ident, top):
             return
+        # Temporal support: a confident misread is right about that one view (a fold, a stick, a
+        # hidden digit) but doesn't last, while the real number keeps coming back. A number has to
+        # be read over a span of frames before it locks, and over a longer one before it replaces
+        # an established number, so a short burst of misreads can't relabel or split a player.
+        changing = ident.number is not None and top != ident.number
+        if ident.span(top) < (cfg.change_span if changing else cfg.lock_span):
+            if not (ident.state == IdState.VERIFY and top == ident.number):   # cheap re-confirm is exempt
+                return
         if ident.state == IdState.LOCKED:
             # recheck: another number takes over once it outweighs the locked one and would have
             # locked on its own (share is not required: early misreads still hold weight)
@@ -264,6 +290,8 @@ class IdentityManager:
                 new.team = ident.team if self.teams is None else None
                 new.vote_w.update(ident.vote_w)   # votes since the trigger belong to the new player
                 new.vote_n.update(ident.vote_n)
+                new.vote_first.update(ident.vote_first)
+                new.vote_last.update(ident.vote_last)
                 if self.teams is not None:
                     self.teams.forget(ident.track_id)   # its color history may be the old player's
                 self._lock(new, top, share)

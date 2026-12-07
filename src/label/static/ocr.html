@@ -34,6 +34,10 @@ main{padding:12px 12px 80px}
 .card.r-fix{background:#2b2512}.card.r-fix .lab{color:var(--warn)}
 .card.r-unk{background:#221b1d;opacity:.75}.card.r-unk .lab{color:var(--bad)}
 .card .src{position:absolute;top:3px;left:3px;font-size:10px;background:#000b;padding:0 4px;border-radius:3px}
+.card .ocr{padding:0 5px 3px;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden}
+.card .ocr.low{opacity:.55}
+.card .ocr.bad{color:var(--warn);font-weight:700}
+.card.disagree{box-shadow:inset 0 0 0 2px var(--warn)}
 .card .typing{position:absolute;inset:0 0 auto 0;height:110px;display:flex;align-items:center;justify-content:center;font-size:42px;font-weight:800;background:#000a;color:#fff}
 #empty{max-width:640px;margin:40px auto;line-height:1.6}
 dialog{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:10px;max-width:560px;width:calc(100% - 32px)}
@@ -57,6 +61,7 @@ progress{width:100%}
     <option value="readable">Readable</option>
     <option value="unknown">Unreadable</option>
     <option value="fixed">Corrected</option>
+    <option value="disagree">OCR disagrees</option>
   </select>
   <select id="game"><option value="">All games</option></select>
   <span class="sp"></span>
@@ -71,7 +76,8 @@ progress{width:100%}
   <h2>Generate crops from labeled frames</h2>
   <p class="muted">For every <b>done</b> frame, each labeled player is tracked for a few seconds before and after, and a torso crop is saved every few video frames with the number you labeled as the suggestion. Frames already processed are skipped, and your reviews are kept.</p>
   <p id="genWaiting"></p>
-  <div class="row"><label>Detector</label><input id="gModel" style="flex:1"></div>
+  <div class="row"><label>Detector</label><select id="gModel" style="flex:1"></select></div>
+  <div class="row" title="Reads every crop's number with this PARSeq checkpoint (crops it already read are skipped). The read shows under each crop; crops where it confidently disagrees get a yellow outline."><label>Read numbers with</label><select id="gOcr" style="flex:1"></select></div>
   <div class="row"><label>Seconds each side</label><input id="gWin" type="number" min="0.5" max="10" step="0.5" value="2" style="width:80px"></div>
   <div class="row"><label>Crop every N frames</label><input id="gStep" type="number" min="1" max="60" value="15" style="width:80px"></div>
   <div id="genProg" style="display:none"><progress id="gBar" value="0" max="1"></progress><div id="gMsg" class="muted"></div></div>
@@ -98,6 +104,7 @@ progress{width:100%}
     <kbd>←</kbd><kbd>→</kbd> crops · <kbd>↑</kbd><kbd>↓</kbd> players
   </div>
   <p class="muted">Only mark a number if you can read it in the crop itself. If the tracker jumped to a different player, mark it unreadable (or type that player's number if it's clearly legible). Crops tagged <b>label</b> are the box you labeled on the sampled frame.</p>
+  <p class="muted">If you picked an OCR model when generating, its read shows under each crop. A <span style="color:var(--warn)">yellow outline</span> means it read a different number than the suggestion (or your review) with confidence ≥ 0.5: often a tracker switch or a typo. Filter <b>OCR disagrees</b> to check just those. It's a hint, not the answer: label what you can read.</p>
   <div class="row" style="justify-content:flex-end"><button id="hClose">Got it</button></div>
 </dialog>
 
@@ -112,7 +119,20 @@ async function api(method, url, body){
   return j;
 }
 const fmt = t => { const m = Math.floor(t/60), s = Math.floor(t%60); return `${m}:${String(s).padStart(2,"0")}`; };
-const state = c => c.label == null ? "" : c.label === "unknown" ? "r-unk" : c.label === c.suggested ? "r-ok" : "r-fix";
+const state = c => (c.label == null ? "" : c.label === "unknown" ? "r-unk" : c.label === c.suggested ? "r-ok" : "r-fix")
+  + (disagrees(c) ? " disagree" : "");
+const OCR_MIN = 0.5;  // reads below this confidence are shown faded and never count as a disagreement
+// The OCR model confidently read a number other than the review (or, unreviewed, the suggestion).
+function disagrees(c){
+  const r = c.ocr; if(!r || r.number == null || r.conf < OCR_MIN) return false;
+  return r.number !== (c.label ?? c.suggested);
+}
+function ocrHtml(c){
+  const r = c.ocr; if(!r) return "";
+  const txt = r.number == null ? "OCR: –" : `OCR: #${r.number} ${r.conf.toFixed(2)}`;
+  const cls = disagrees(c) ? "bad" : (r.number == null || r.conf < OCR_MIN ? "low" : "");
+  return `<div class="ocr ${cls}" title="${r.model}">${txt}</div>`;
+}
 
 async function load(keepPos){
   D = await api("GET", "/api/ocr");
@@ -130,7 +150,7 @@ function build(keepPos){
   const f = $("#filter").value, game = $("#game").value;
   const keep = c => (!game || c.video === game) && (
     f === "all" || (f === "todo" && c.label == null) || (f === "readable" && c.label && c.label !== "unknown") ||
-    (f === "unknown" && c.label === "unknown") || (f === "fixed" && c.label && c.label !== "unknown" && c.label !== c.suggested));
+    (f === "unknown" && c.label === "unknown") || (f === "fixed" && c.label && c.label !== "unknown" && c.label !== c.suggested) || (f === "disagree" && disagrees(c)));
   const by = new Map();
   for(const c of D.crops){ if(!keep(c)) continue; const k = c.frame_id + "|" + c.box_id; if(!by.has(k)) by.set(k, []); by.get(k).push(c); }
   groups = [...by.values()];
@@ -152,7 +172,7 @@ function render(){
       <span class="team-${c0.team}">${c0.team}</span><span class="muted">${c0.cls} · ${c0.video} frame ${+t} · box ${c0.box_id} · ${g.length} crops</span></div>
       <div class="cards">${g.map((c, j) => `<div class="card ${state(c)}" data-g="${i}" data-c="${j}" title="${c.id}">
         ${c.source === "label" ? '<span class="src">label</span>' : ""}<img loading="lazy" src="/ocr/img/${c.id}.jpg">
-        <div class="cap"><span class="muted">${c.dt > 0 ? "+" : ""}${c.dt.toFixed(1)}s</span><span class="lab">${c.label == null ? "·" : c.label === "unknown" ? "unk" : "#" + c.label}</span></div></div>`).join("")}</div></section>`;
+        <div class="cap"><span class="muted">${c.dt > 0 ? "+" : ""}${c.dt.toFixed(1)}s</span><span class="lab">${c.label == null ? "·" : c.label === "unknown" ? "unk" : "#" + c.label}</span></div>${ocrHtml(c)}</div>`).join("")}</div></section>`;
   }).join("");
   select(gi, ci, false);
 }
@@ -169,6 +189,7 @@ function refreshCard(g, c){
   const el = cardEl(g, c), x = groups[g][c]; if(!el) return;
   el.className = `card ${state(x)}` + (g === gi && c === ci ? " sel" : "");
   el.querySelector(".lab").textContent = x.label == null ? "·" : x.label === "unknown" ? "unk" : "#" + x.label;
+  const o = el.querySelector(".ocr"); if(o) o.outerHTML = ocrHtml(x);
 }
 function setLabel(g, c, label){
   const x = groups[g][c]; const prev = x.label; x.label = label; refreshCard(g, c);
@@ -220,7 +241,7 @@ $("#game").onchange = () => build(false);
 let polling = null;
 function job(){
   const j = D.job, running = j.state === "running";
-  $("#genBtn").textContent = running ? `Generating… ${j.total ? Math.round(100*j.done/j.total) + "%" : ""}` : "Generate crops";
+  $("#genBtn").textContent = running ? `${j.message.startsWith("reading") ? "Reading" : "Generating"}… ${j.total ? Math.round(100*j.done/j.total) + "%" : ""}` : "Generate crops";
   $("#genProg").style.display = j.state === "idle" ? "none" : "";
   $("#gBar").max = j.total || 1; $("#gBar").value = j.done; $("#gMsg").textContent = j.message;
   $("#gGo").disabled = running;
@@ -230,14 +251,29 @@ function job(){
       msg(r.job.message, r.job.state === "error" ? "err" : "ok"); }
   }, 1500);
 }
-$("#genBtn").onclick = () => {
-  $("#gModel").value ||= D.default_model;
-  $("#genWaiting").textContent = D.frames_waiting ? `${D.frames_waiting} done frame(s) haven't been processed yet. This takes roughly a few seconds per frame.` : "Every done frame is already processed. Label more frames, or close.";
+const OCR_MODEL_KEY = "hvl-ocr-model", OCR_READER_KEY = "hvl-ocr-reader";
+$("#genBtn").onclick = async () => {
+  if(!$("#gModel").options.length){
+    try{
+      const r = await api("GET", "/api/models");
+      let pick = null; try{ pick = localStorage.getItem(OCR_MODEL_KEY); }catch{}
+      if(!r.models.includes(pick)) pick = r.models.includes(r.ocr_default) ? r.ocr_default : r.default;
+      $("#gModel").replaceChildren(...r.models.map(m => new Option(m, m, m === pick, m === pick)));
+      let rp = null; try{ rp = localStorage.getItem(OCR_READER_KEY); }catch{}
+      if(rp !== "" && !r.ocr_models.includes(rp)) rp = r.ocr_models[0] || "";
+      $("#gOcr").replaceChildren(new Option("don't read numbers", "", rp === "", rp === ""),
+        ...r.ocr_models.map(m => new Option(m, m, m === rp, m === rp)));
+    }catch(e){ msg(e.message, "err"); }
+  }
+  const unread = D.crops.filter(c => !c.ocr || c.ocr.model !== $("#gOcr").value).length;
+  $("#genWaiting").textContent = (D.frames_waiting ? `${D.frames_waiting} done frame(s) haven't been processed yet. This takes roughly a few seconds per frame.` : "Every done frame already has crops.")
+    + ($("#gOcr").value && unread ? ` ${unread} existing crop(s) haven't been read by this OCR model yet.` : "");
   $("#genDlg").showModal();
 };
 $("#gClose").onclick = () => $("#genDlg").close();
 $("#gGo").onclick = async () => {
-  try{ D.job = await api("POST", "/api/ocr/generate", {model: $("#gModel").value, window_s: +$("#gWin").value, step: +$("#gStep").value}); job(); }
+  try{ localStorage.setItem(OCR_MODEL_KEY, $("#gModel").value); localStorage.setItem(OCR_READER_KEY, $("#gOcr").value); }catch{}
+  try{ D.job = await api("POST", "/api/ocr/generate", {model: $("#gModel").value, ocr_model: $("#gOcr").value, window_s: +$("#gWin").value, step: +$("#gStep").value}); job(); }
   catch(e){ $("#gMsg").textContent = e.message; $("#genProg").style.display = ""; }
 };
 

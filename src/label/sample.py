@@ -84,7 +84,7 @@ def sample_video(
     Does not touch project.json, so a caller can merge the result in under its own lock.
     Frames that barely differ from the previous kept frame (mean absolute difference of a small
     grayscale thumbnail below ``min_change``, on a 0-255 scale) are skipped: these are usually
-    stoppages or the empty rink. ``detect`` pre-labels each kept frame as ``player`` boxes.
+    stoppages or the empty rink. ``detect`` pre-labels each kept frame; its cls column indexes CLASSES (see label.models.ProjectDetector).
     """
     check_game_name(game)
     if n < 1:
@@ -120,11 +120,11 @@ def sample_video(
                 cv2.imwrite(str(frames_dir / f"{fid}.jpg"), frame, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
                 boxes = []
                 if detect is not None:
-                    for x1, y1, x2, y2, score, _ in detect(frame):
+                    for x1, y1, x2, y2, score, c in detect(frame):
                         if score < prelabel_conf:
                             continue
                         boxes.append({
-                            "id": len(boxes) + 1, "cls": CLASSES[0],
+                            "id": len(boxes) + 1, "cls": CLASSES[int(c)] if 0 <= int(c) < len(CLASSES) else CLASSES[0],
                             "xyxy": [round(float(v), 1) for v in (x1, y1, x2, y2)],
                             "team": None, "number": None, "visibility": None, "source": "yolo",
                             "score": round(float(score), 3),

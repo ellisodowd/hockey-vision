@@ -47,8 +47,9 @@ def add(
     start: str = typer.Option("0", "--start", help="Start time, seconds or H:MM:SS (skip warmups)."),
     end: Optional[str] = typer.Option(None, "--end", help="End time, seconds or H:MM:SS. Default: end of video."),
     min_change: float = typer.Option(2.0, "--min-change", help="Skip frames this similar to the previous pick (0 = keep all)."),
-    prelabel: bool = typer.Option(True, "--prelabel/--no-prelabel", help="Pre-fill boxes with YOLO 'person' detections."),
-    model: str = typer.Option("yolo26n.pt", "--model", help="Detector used for pre-labeling."),
+    prelabel: bool = typer.Option(True, "--prelabel/--no-prelabel", help="Pre-fill boxes with detector boxes."),
+    model: str = typer.Option("yolo26n.pt", "--model",
+                              help="Detector used for pre-labeling. A fine-tune (player/goalie/referee) also fills in the class."),
     conf: float = typer.Option(0.25, "--conf", help="Min detector score for a pre-labeled box."),
     imgsz: int = typer.Option(1920, "--imgsz", help="Detector input size (use the video width if smaller)."),
 ) -> None:
@@ -59,9 +60,12 @@ def add(
         _fail(f"video not found: {video}")
     detect = None
     if prelabel:
-        from detect.detector import Detector
+        from label.models import ProjectDetector, resolve_model
 
-        detect = Detector(model, imgsz=imgsz, conf=conf, classes="person")
+        try:
+            detect = ProjectDetector(resolve_model(model, "."), width=imgsz, conf=conf)
+        except LabelError as e:
+            _fail(str(e))
     try:
         add_video(project, video, game, n=n, start_s=parse_time(start),
                   end_s=parse_time(end) if end else None, min_change=min_change,
@@ -130,6 +134,8 @@ def ocr_crops(
     step: int = typer.Option(15, "--step", help="Save a crop every N video frames (15 = every 0.5 s at 30 fps)."),
     game: list[str] = typer.Option([], "--game", help="Only these games (repeatable)."),
     redo: bool = typer.Option(False, "--redo", help="Re-process frames that already have crops."),
+    ocr: str = typer.Option("", "--ocr", help="Also read every crop's number with PARSeq: a checkpoint path, e.g. "
+                            "models/parseq_ft_v1_time.pt, or 'parseq-pretrained'. Shown next to each crop at /ocr."),
 ) -> None:
     """Track each labeled player around their done frame and save torso crops for OCR review (page: /ocr)."""
     from tqdm import tqdm
@@ -153,6 +159,19 @@ def ocr_crops(
     bar.close()
     typer.echo(f"{r['new_crops']} new crops from {r['frames']} frames; {r['crops']} crops total, "
                f"{r['reviewed']} reviewed. Review them at /ocr in the labeler.")
+    if ocr:
+        from identify.ocr import PARSeqBackend
+        from label.models import resolve_ocr_model
+        from label.ocr import read_numbers
+
+        try:
+            ckpt = resolve_ocr_model(ocr, ".")
+        except LabelError as e:
+            _fail(str(e))
+        bar = tqdm(unit="crop", desc=f"reading with {Path(ocr).name}")
+        rr = read_numbers(project, PARSeqBackend(checkpoint=ckpt), ocr, progress=prog)
+        bar.close()
+        typer.echo(f"{Path(ocr).name} read {rr['read']} crops ({rr['with_number']} with a number).")
 
 
 @app.command("ocr-export")

@@ -38,10 +38,12 @@ def scene(players):
 
 # State-machine tests use quality 1 for every view; the quality tests below turn it back on.
 NEUTRAL_QUALITY = dict(good_box_h=0, sharp_ref=0)
+# Most tests are a few frames long, shorter than the temporal-support spans; the span tests turn them on.
+NO_SPAN = dict(lock_span=0, change_span=0)
 
 
 def mgr(ocr, **cfg):
-    return IdentityManager(ocr, config=IdentityConfig(ocr_every=1, **{**NEUTRAL_QUALITY, **cfg}))
+    return IdentityManager(ocr, config=IdentityConfig(ocr_every=1, **{**NEUTRAL_QUALITY, **NO_SPAN, **cfg}))
 
 
 def run(m, seq, events=None):
@@ -83,7 +85,7 @@ def test_ocr_retries_until_number_visible():
 
 def test_ocr_every_throttles():
     ocr = CountingOCR()
-    m = IdentityManager(ocr, config=IdentityConfig(ocr_every=5, lock_reads=100))
+    m = IdentityManager(ocr, config=IdentityConfig(**NO_SPAN, ocr_every=5, lock_reads=100))
     run(m, [[(1, 100, 17)]] * 20)
     assert ocr.calls == 4  # frames 1, 6, 11, 16
 
@@ -141,12 +143,12 @@ def test_tracker_events_trigger_verify():
 
 def test_small_boxes_and_roster():
     ocr = CountingOCR()
-    m = IdentityManager(ocr, roster=Roster({"home": {22}}), config=IdentityConfig(ocr_every=1))
+    m = IdentityManager(ocr, roster=Roster({"home": {22}}), config=IdentityConfig(**NO_SPAN, ocr_every=1))
     ids = run(m, [[(1, 100, 17)]] * 10)  # 17 is not on the roster
     assert ids[0].state == IdState.UNKNOWN and ocr.calls == 10
 
     ocr2 = CountingOCR()
-    m2 = IdentityManager(ocr2, config=IdentityConfig(ocr_every=1, min_box_h=200))
+    m2 = IdentityManager(ocr2, config=IdentityConfig(**NO_SPAN, ocr_every=1, min_box_h=200))
     run(m2, [[(1, 100, 17)]] * 5)
     assert ocr2.calls == 0
 
@@ -160,7 +162,7 @@ class OneTeam:
 
 def test_number_held_by_a_live_teammate_cant_be_locked():
     ocr = CountingOCR()
-    m = IdentityManager(ocr, teams=OneTeam(), config=IdentityConfig(ocr_every=1, **NEUTRAL_QUALITY))
+    m = IdentityManager(ocr, teams=OneTeam(), config=IdentityConfig(**NO_SPAN, ocr_every=1, **NEUTRAL_QUALITY))
     # track 1 locks #17; track 2 appears later, also reading 17, while track 1 is on screen
     seq = [[(1, 100, 17)]] * 3 + [[(1, 100, 17), (2, 600, 17)]] * 6
     ids = run(m, seq)
@@ -176,7 +178,7 @@ def test_number_held_by_a_live_teammate_cant_be_locked():
 def test_duplicate_number_without_unique_rule_goes_to_verify():
     ocr = CountingOCR()
     m = IdentityManager(ocr, teams=OneTeam(),
-                        config=IdentityConfig(ocr_every=1, unique_numbers=False, **NEUTRAL_QUALITY))
+                        config=IdentityConfig(**NO_SPAN, ocr_every=1, unique_numbers=False, **NEUTRAL_QUALITY))
     seq = [[(1, 100, 17)]] * 3 + [[(1, 100, 17), (2, 600, 17)]] * 3
     ids = run(m, seq)
     by_tid = {i.track_id: i for i in ids}
@@ -196,7 +198,7 @@ class LateTeams:
 
 def test_first_to_lock_keeps_a_duplicate_number():
     ocr = CountingOCR()
-    m = IdentityManager(ocr, teams=LateTeams(at=8), config=IdentityConfig(ocr_every=1, **NEUTRAL_QUALITY))
+    m = IdentityManager(ocr, teams=LateTeams(at=8), config=IdentityConfig(**NO_SPAN, ocr_every=1, **NEUTRAL_QUALITY))
     # both lock #17 before teams are known (track 2 two frames later); then teams arrive
     seq = [[(1, 100, 17)]] * 2 + [[(1, 100, 17), (2, 600, 17)]] * 8
     ids = run(m, seq)
@@ -220,7 +222,7 @@ class FlipTeam:
 
 def test_team_flip_splits_track():
     ocr = CountingOCR()
-    m = IdentityManager(ocr, teams=FlipTeam(at=8), config=IdentityConfig(ocr_every=1, **NEUTRAL_QUALITY))
+    m = IdentityManager(ocr, teams=FlipTeam(at=8), config=IdentityConfig(**NO_SPAN, ocr_every=1, **NEUTRAL_QUALITY))
     ids = run(m, [[(1, 100, 17), (2, 600, 22)]] * 12)
     by_tid = {i.track_id: i for i in ids}
     assert by_tid[1].out_id == SPLIT_ID_BASE + 1 and by_tid[1].team == "C" and by_tid[2].out_id == 2
@@ -230,7 +232,7 @@ def test_team_flip_splits_track():
 
 def test_team_flip_split_can_be_turned_off():
     m = IdentityManager(CountingOCR(), teams=FlipTeam(at=8),
-                        config=IdentityConfig(ocr_every=1, split=False, **NEUTRAL_QUALITY))
+                        config=IdentityConfig(**NO_SPAN, ocr_every=1, split=False, **NEUTRAL_QUALITY))
     ids = run(m, [[(1, 100, 17), (2, 600, 22)]] * 12)
     assert all(i.out_id == i.track_id for i in ids) and not any(e["event"] == "split" for e in m.events)
 
@@ -325,7 +327,7 @@ def test_identity_skips_color_for_locked_tracks():
             Spy.observed += 1
             super().observe(tid, color)
     ta = Spy(small_cfg())
-    m = IdentityManager(CountingOCR(), teams=ta, config=IdentityConfig(ocr_every=1))
+    m = IdentityManager(CountingOCR(), teams=ta, config=IdentityConfig(**NO_SPAN, ocr_every=1))
     frame = np.zeros((400, 1000, 3), np.uint8)
     frame[:, :500] = 255                   # left half white, right half navy-ish (BGR)
     frame[:, 500:] = (80, 30, 20)
@@ -411,6 +413,70 @@ def test_recheck_waits_for_good_views_and_keeps_correct_lock():
     ids = run_tall(m, good)
     assert ocr.calls == 5  # recheck every 2 frames on the good views
     assert ids[0].state == IdState.LOCKED and ids[0].number == 17
+    assert [e["event"] for e in m.events] == ["new", "locked"]
+
+
+# ---------------------------------------------------------------- temporal support
+
+class ScriptedOCR(CallableOCR):
+    """Reads the number painted in the crop, except on frames in ``misreads`` (frame -> number),
+    where it confidently reads that number instead: a misread that's right about its one view."""
+    def __init__(self, m_ref, misreads):
+        self.m_ref, self.misreads = m_ref, misreads
+        super().__init__(self._read)
+
+    def _read(self, crop):
+        f = self.m_ref[0]._frame
+        if f in self.misreads:
+            return self.misreads[f], 0.99
+        n = int(round(crop[crop.shape[0] // 2, crop.shape[1] // 2].mean() / 10))
+        return (n, 0.9) if n > 0 else (None, 0.0)
+
+
+def span_mgr(misreads, **cfg):
+    ref = []
+    m = IdentityManager(ScriptedOCR(ref, misreads), config=IdentityConfig(
+        ocr_every=1, **{**NEUTRAL_QUALITY, "lock_span": 4, "change_span": 12, **cfg}))
+    ref.append(m)
+    return m
+
+
+# #17 locks, then crosses another player (VERIFY), then a confident burst of "7" (a hidden digit)
+CROSS_17 = ([[(1, 100, 17), (2, 600, 22)]] * 6 + [[(1, 330, 17), (2, 350, 22)]] * 3
+            + [[(1, 100, 17), (2, 600, 22)]] * 20)
+
+
+def test_short_burst_of_confident_misreads_cannot_split():
+    m = span_mgr({f: 7 for f in range(10, 15)})       # 5 reads of "7" in a row, conf 0.99
+    ids = run(m, CROSS_17)
+    by_tid = {i.track_id: i for i in ids}
+    assert by_tid[1].number == 17 and by_tid[1].state == IdState.LOCKED and by_tid[1].out_id == 1
+    assert not any(e["event"] in ("split", "reassigned") for e in m.events)
+
+
+def test_same_burst_splits_without_temporal_support():
+    m = span_mgr({f: 7 for f in range(10, 15)}, lock_span=0, change_span=0)
+    run(m, CROSS_17)
+    assert any(e["event"] == "split" for e in m.events)   # what the span rule prevents
+
+
+def test_sustained_new_number_still_splits_after_change_span():
+    # a real id swap: after the crossing, track 1 is now #22 for good
+    seq = ([[(1, 100, 17), (2, 600, 22)]] * 6 + [[(1, 330, 17), (2, 350, 22)]] * 3
+           + [[(1, 600, 22), (2, 100, 17)]] * 20)
+    m = span_mgr({})
+    ids = run(m, seq)
+    by_tid = {i.track_id: i for i in ids}
+    assert by_tid[1].number == 22 and by_tid[2].number == 17
+    split = next(e for e in m.events if e["event"] == "split" and e["track_id"] == 1)
+    assert split["frame"] >= 10 + 12                    # waited for change_span, not 3 reads
+
+
+def test_misread_burst_cannot_lock_a_new_track():
+    # an unlocked track sees a confident burst of "7" before the real "17" shows up
+    m = span_mgr({f: 7 for f in range(1, 4)})
+    ids = run(m, [[(1, 100, 17)]] * 12)
+    assert ids[0].number == 17 and ids[0].state == IdState.LOCKED
     assert [e["event"] for e in m.events] == ["new", "locked"]
 
 
