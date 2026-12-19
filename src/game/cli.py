@@ -5,7 +5,7 @@
     hv-game rinks                                               # the saved rink calibrations
     hv-game check                                               # is everything installed and in place?
 
-It picks the newest detector in models/ (detector_v2, then v1, then the stock model), the
+It picks the newest detector in models/ (detector_v3, then v2, then v1, then the stock model), the
 fine-tuned jersey reader if it's there, and the rink calibration: --rink NAME matches a file in
 calibrations/ by name (any unique part of it, e.g. "gcu"); without --rink it uses the one named
 after the video, if there is one.
@@ -31,9 +31,9 @@ import typer
 
 app = typer.Typer(add_completion=False, help=__doc__, no_args_is_help=True)
 
-DETECTORS = [Path("models/detector_v2/weights/best.pt"), Path("models/detector_v1/weights/best.pt")]
+DETECTORS = [Path("models/detector_v3/weights/best.pt"), Path("models/detector_v2/weights/best.pt"), Path("models/detector_v1/weights/best.pt")]
 STOCK_DETECTOR = "yolo26n.pt"
-OCR_DIR = Path("models/parseq_ft_v1")
+OCR_DIRS = [Path("models/parseq_ft_v3"), Path("models/parseq_ft_v1")]
 CAL_DIR = Path("calibrations")
 
 
@@ -67,8 +67,11 @@ def find_detector() -> tuple[str, bool]:
 
 
 def find_ocr_weights() -> Optional[Path]:
-    found = sorted(OCR_DIR.glob("*.pt")) if OCR_DIR.is_dir() else []
-    return found[0] if found else None
+    for d in OCR_DIRS:
+        found = sorted(d.glob("*.pt")) if d.is_dir() else []
+        if found:
+            return found[0]
+    return None
 
 
 def calibrations() -> list[Path]:
@@ -231,9 +234,11 @@ def check() -> None:
     try:
         import torch
 
-        gpu = torch.cuda.is_available()
+        mps = not torch.cuda.is_available() and torch.backends.mps.is_available()
+        gpu = torch.cuda.is_available() or mps
         line(True, f"PyTorch {torch.__version__}")
-        line(gpu, "GPU: " + (torch.cuda.get_device_name(0) if gpu else "not used (CPU only, ~10x slower)"),
+        name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "Apple GPU (MPS)" if mps else ""
+        line(gpu, "GPU: " + (name if gpu else "not used (CPU only, ~10x slower)"),
              "run setup.ps1, which installs the GPU build when it finds an NVIDIA card")
     except ImportError:
         line(False, "PyTorch", "run setup.ps1")

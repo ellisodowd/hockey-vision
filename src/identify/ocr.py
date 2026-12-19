@@ -122,7 +122,8 @@ class PARSeqBackend:
             else:
                 model.model.load_state_dict(sd)    # the released pretrained file: the inner model
         self.torch = torch
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = device or ("cuda" if torch.cuda.is_available()
+                                 else "mps" if torch.backends.mps.is_available() else "cpu")
         self.model = model.eval().to(self.device)
         self.h, self.w = model.hparams.img_size
         tok = model.tokenizer

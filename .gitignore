@@ -15,3 +15,7 @@ out/
 datasets/
 models/
 .wrangler/
+
+# local-only files
+/labels_*.json
+.mcp.json
