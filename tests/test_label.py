@@ -79,6 +79,18 @@ def test_done_requires_team_and_number(project):
     assert fr["status"] == "done" and [b["id"] for b in fr["boxes"]] == [1, 2]
 
 
+def test_labeler_is_recorded(project):
+    from label.project import progress
+    p = load_project(project)
+    fid = p["frames"][0]["id"]
+    update_frame(p, fid, [box()], "todo", "ana")
+    fr = update_frame(p, fid, [box()], "done", "ben")
+    assert fr["labeled_by"] == "ben" and fr["done_by"] == "ben"
+    fr = update_frame(p, fid, [box()], "done", "you")  # a later review edit keeps who finished it
+    assert fr["labeled_by"] == "you" and fr["done_by"] == "ben"
+    assert progress(p)["by_labeler"] == {"ben": 1}
+
+
 def test_removed_frames_leave_progress_ai_and_export(project, tmp_path):
     from label.ai import AgentAPI
     from label.project import progress
@@ -566,6 +578,93 @@ def test_ocr_review_api(tmp_path):
     finally:
         httpd.shutdown()
 
+
+def test_prelabel_keeps_finetuned_classes(tmp_path):
+    from label.sample import default_prelabel_model
+
+    class FineTuned:  # a fine-tuned detector: our class names, one goalie and one referee
+        names = {0: "player", 1: "goalie", 2: "referee"}
+
+        def __call__(self, frame):
+            return np.array([[10, 20, 40, 90, 0.9, 1], [100, 30, 130, 80, 0.8, 2]], np.float32)
+
+    add_video(tmp_path / "proj", make_video(tmp_path / "g.mp4"), "g", n=2, detect=FineTuned(), log=lambda s: None)
+    boxes = load_project(tmp_path / "proj")["frames"][0]["boxes"]
+    assert [b["cls"] for b in boxes] == ["goalie", "referee"] and all(b["source"] == "yolo" for b in boxes)
+    # a COCO-style detector without our names -> every box starts as a player
+    add_video(tmp_path / "p2", make_video(tmp_path / "h.mp4"), "h", n=2, detect=fake_detect, log=lambda s: None)
+    assert {b["cls"] for f in load_project(tmp_path / "p2")["frames"] for b in f["boxes"]} == {"player"}
+
+    assert default_prelabel_model(tmp_path) == "yolo26n.pt"
+    (tmp_path / "out").mkdir()
+    for v in (1, 2, 10):
+        (tmp_path / "out" / f"best_v{v}.pt").write_bytes(b"")
+    assert default_prelabel_model(tmp_path).endswith("best_v10.pt")
+
+
+def _browser_labels(video: Path, frames: list[tuple[int, float, str]], **extra) -> dict:
+    """A labels file like the in-browser labeler writes: (true frame index, reported time, status)."""
+    import base64
+
+    from label.local_import import FORMAT, _thumb
+
+    cap = cv2.VideoCapture(str(video))
+    out = []
+    for idx, t, status in frames:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, img = cap.read()
+        assert ok
+        thumb = base64.b64encode(_thumb(img).astype(np.uint8).tobytes()).decode()
+        out.append({"id": f"g_t{int(t * 1000)}", "video": "g", "frame": 0, "t": t, "media_time": t, "status": status,
+                    "boxes": [box(team="home", number=None, source="yolo", score=0.9)], "thumb": thumb,
+                    "done_by": "ana" if status == "done" else None})
+    cap.release()
+    return {"format": FORMAT, "labeler": "ana", "frames": out,
+            "videos": {"g": {"file_name": video.name, "file_size": video.stat().st_size, "width": W, "height": H}}, **extra}
+
+
+def test_import_browser_labels(tmp_path):
+    from label.local_import import import_labels
+
+    video = make_video(tmp_path / "g.mp4", n=60)
+    # The browser's time can be a frame off; the thumbnail picks the right one (frame 30, not 31).
+    data = _browser_labels(video, [(10, 10 / FPS, "done"), (30, 31 / FPS, "done"), (40, 40 / FPS, "todo")])
+    f = tmp_path / "labels.json"
+    f.write_text(json.dumps(data))
+    s = import_labels(f, tmp_path / "proj", {None: video}, log=lambda m: None)
+    assert s["games"]["g"]["added"] == 2  # the todo frame is left out
+    p = load_project(tmp_path / "proj")
+    assert [fr["frame"] for fr in p["frames"]] == [10, 30]
+    fr = p["frames"][0]
+    assert fr["status"] == "done" and fr["done_by"] == "ana" and fr["boxes"][0]["number"] == "unknown"
+    assert (tmp_path / "proj" / "frames" / f"{fr['id']}.jpg").exists()
+    # Importing again skips frames already there.
+    s = import_labels(f, tmp_path / "proj", {None: video}, log=lambda m: None)
+    assert s["games"]["g"]["added"] == 0 and s["games"]["g"]["skipped_existing"] == 2
+
+
+def test_import_rejects_a_different_video(tmp_path):
+    from label.local_import import import_labels
+
+    video = make_video(tmp_path / "g.mp4", n=30)
+    data = _browser_labels(video, [(5, 5 / FPS, "done")])
+    data["videos"]["g"]["file_size"] += 1
+    f = tmp_path / "labels.json"
+    f.write_text(json.dumps(data))
+    with pytest.raises(LabelError, match="not the same file"):
+        import_labels(f, tmp_path / "proj", {None: video}, log=lambda m: None)
+
+
+def test_build_web(tmp_path):
+    from label.local_import import build_web
+
+    model = tmp_path / "m.onnx"
+    model.write_bytes(b"onnx")
+    d = build_web(tmp_path / "site", model)
+    html = (d / "index.html").read_text()
+    assert html.index('src="local.js"') < html.index('"use strict";')
+    man = json.loads((d / "model.json").read_text())
+    assert (d / "local.js").exists() and b"".join((d / p).read_bytes() for p in man["parts"]) == b"onnx"
 
 def test_prelabel_keeps_detector_class(tmp_path):
     def goalie_detect(frame):

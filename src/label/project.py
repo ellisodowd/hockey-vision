@@ -139,7 +139,8 @@ def incomplete_boxes(frame: dict[str, Any]) -> list[str]:
     return [f"box {i} ({b['cls']}) is missing a team" for i, b in enumerate(frame["boxes"], 1) if b.get("team") is None]
 
 
-def update_frame(project: dict[str, Any], frame_id: str, boxes: list[dict], status: str) -> dict[str, Any]:
+def update_frame(project: dict[str, Any], frame_id: str, boxes: list[dict], status: str,
+                 labeler: Optional[str] = None) -> dict[str, Any]:
     """Replace a frame's boxes and status. A frame only becomes 'done' when every box has a team;
     boxes left without a number are saved as 'unknown' at that point."""
     fr = find_frame(project, frame_id)
@@ -157,6 +158,10 @@ def update_frame(project: dict[str, Any], frame_id: str, boxes: list[dict], stat
         for b in cleaned:
             if b["number"] is None:
                 b["number"] = UNKNOWN
+    if labeler:
+        new["labeled_by"] = labeler  # last person to save the frame
+        if status == "done" and fr.get("status") != "done":
+            new["done_by"] = labeler
     fr.update(new)
     return fr
 
@@ -170,7 +175,11 @@ def progress(project: dict[str, Any]) -> dict[str, Any]:
             continue
         g["total"] += 1
         g["done"] += fr["status"] == "done"
-    return {"done": sum(g["done"] for g in by_game.values()),
+    by_labeler: dict[str, int] = {}
+    for fr in project["frames"]:
+        if fr["status"] == "done" and fr.get("done_by"):
+            by_labeler[fr["done_by"]] = by_labeler.get(fr["done_by"], 0) + 1
+    return {"done": sum(g["done"] for g in by_game.values()), "by_labeler": by_labeler,
             "total": sum(g["total"] for g in by_game.values()),
             "removed": sum(g["removed"] for g in by_game.values()), "by_game": by_game}
 

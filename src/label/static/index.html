@@ -83,6 +83,7 @@ pre.cmd{white-space:pre-wrap;background:#111316;border:1px solid var(--line);bor
   <button id="done" class="primary" title="Mark done and go to next (Enter)">Done ✓</button>
   <button id="ocrBtn" title="Review jersey-number crops for OCR training" onclick="location.href='/ocr'">Numbers</button>
   <button id="exportBtn" title="Export a training dataset">Export</button>
+  <button id="whoBtn" title="Your name, saved with every frame you label. Click to change.">👤 <span id="who"></span></button>
   <button id="helpBtn" title="How to label">?</button>
 </header>
 
@@ -164,21 +165,33 @@ let saveTimer = null, saving = Promise.resolve();
 let rev = 0;  // server change counter; other writers (an AI agent) bump it
 
 // ------------------------------------------------------------------ server
+// Local mode (local.html): window.HV_LOCAL replaces the server with storage in this browser.
+const LOCAL = window.HV_LOCAL || null;
 async function api(method, url, body){
+  if(LOCAL) return LOCAL.api(method, url, body);
   const r = await fetch(url, {method, keepalive: method !== "GET", headers:{"Content-Type":"application/json"}, body: body && JSON.stringify(body)});
   const j = await r.json();
   if(!r.ok) throw new Error(j.error || r.statusText);
   return j;
+}
+// Who is labeling: kept in this browser, sent with every save (a hosted login's email wins on the server).
+function labelerName(){ try{ return localStorage.getItem("hv-labeler") || ""; }catch(e){ return ""; } }
+function askLabeler(){
+  const n = (prompt("Your name (saved with every frame you label):", labelerName()) || "").trim();
+  if(n){ try{ localStorage.setItem("hv-labeler", n); }catch(e){} }
+  $("#who").textContent = labelerName() || "set name";
 }
 function msg(text, kind=""){ const m=$("#msg"); m.textContent=text; m.className=kind; }
 
 async function load(){
   P = await api("GET", "/api/project");
   rev = P.rev || 0;
+  $("#whoBtn").onclick = askLabeler;
+  if(!labelerName()) askLabeler(); else $("#who").textContent = labelerName();
   buildButtons();
   applyFilter();
   refreshHeader(); refreshPanel();
-  if(!P.frames.length){ showEmpty(true); openGames(); return; }
+  if(!P.frames.length){ showEmpty(true); gamesDialog(); return; }
   const firstTodo = P.frames.findIndex(f => f.status === "todo");
   await openFrame(firstTodo >= 0 ? firstTodo : 0);
   maybeHelp();
@@ -206,7 +219,7 @@ function save(status){
   clearTimeout(saveTimer);
   const f = frame(); if(!f) return saving;
   const st = status || f.status;
-  const payload = {boxes: boxes.map(b => ({...b})), status: st};
+  const payload = {boxes: boxes.map(b => ({...b})), status: st, labeler: labelerName()};
   const id = f.id;
   saving = saving.then(async () => {
     try{
@@ -259,7 +272,8 @@ async function openFrame(i){
   closeClip();
   img = new Image();
   img.onload = () => { fit(); draw(); };
-  img.src = `/img/${frame().id}.jpg`;
+  if(LOCAL){ const id = frame().id; LOCAL.imgUrl(id).then(u => { if(frame() && frame().id === id) img.src = u; }); }
+  else img.src = `/img/${frame().id}.jpg`;
   msg("");
   refreshHeader(); refreshPanel();
 }
@@ -496,7 +510,8 @@ function playClip(){
   clipT = f.t;
   $("#clip").style.display = "flex";
   $("#clipInfo").textContent = `${f.video} ${fmtTime(f.t - c)} – ${fmtTime(f.t + c)}. Labels stay on the frame at ${fmtTime(f.t)}.`;
-  const src = `/video/${encodeURIComponent(f.video)}`;
+  const src = LOCAL ? LOCAL.videoUrl(f.video) : `/video/${encodeURIComponent(f.video)}`;
+  if(!src){ closeClip(); LOCAL.askVideo(f.video); return; }
   const start = () => { vid.currentTime = Math.max(0, f.t - c); vid.play().catch(() => {}); };
   if(!vid.src.endsWith(src)){ vid.src = src; vid.onloadedmetadata = start; } else start();
   vid.ontimeupdate = () => { if(vid.currentTime > clipT + c) vid.currentTime = Math.max(0, clipT - c); };
@@ -740,9 +755,10 @@ function maybeHelp(){
   try{ seen = localStorage.getItem("hvl-help-seen") === "1"; }catch{}
   if(!seen && !modalOpen()) openHelp();
 }
-$("#gamesBtn").onclick = openGames;
-$("#emptyAdd").onclick = openGames;
-$("#exportBtn").onclick = openExport;
+const gamesDialog = () => (LOCAL ? LOCAL.openGames : openGames)();
+$("#gamesBtn").onclick = gamesDialog;
+$("#emptyAdd").onclick = gamesDialog;
+$("#exportBtn").onclick = () => (LOCAL ? LOCAL.openExport : openExport)();
 $("#helpBtn").onclick = openHelp;
 
 // Pick up labels an AI agent (MCP) saved while this page is open.

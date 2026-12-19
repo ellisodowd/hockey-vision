@@ -1,10 +1,55 @@
 # Hockey Vision
 
-CS180/280A final project (UC Berkeley, Fall 2026) by Nikita Nashenko, Ellis O'Dowd, and Jessica Li.
+**Turning raw hockey game film into a record of every player: who they are, which team they're on, and where they are on the ice, frame by frame.**
 
-We use computer vision on Cal Ice Hockey game footage to detect and track players and the puck (YOLO26), identify players by jersey number (OCR), and map them onto a top-down rink with a homography, so we can compute stats like player speed, time on ice, and shifts.
+CS 180/280A final project (UC Berkeley, Fall 2026) by Ellis O'Dowd, Nikita Nashenko and Jessica Li, built on Cal Ice Hockey game footage.
 
-[Link to proposal](https://docs.google.com/document/d/1lznrHTQNxP61BSuNCkVPr8zvCDYgIEyhROrcDW2ItI0/edit?usp=sharing)
+**[Full write-up with videos →](https://ellisodowd.github.io/final/)**
+
+![Tracked players in the LiveBarn camera view (top) and on a top-down rink map (bottom)](figures/demo_rink_map.gif)
+
+*Top: a fixed LiveBarn fisheye camera, with each tracked player's jersey number. Bottom: the same players mapped onto the rink in meters, colored by team.*
+
+## Pipeline
+
+| Stage | What it does | How |
+|---|---|---|
+| **Detect** | Find every player, goalie and referee | YOLO26s fine-tuned at 1280 px on our own labeled dataset |
+| **Track** | Keep one ID per player across frames | ByteTrack (Kalman filter + two-stage matching) |
+| **Identify** | Turn a track into "Cal #21" | Fine-tuned PARSeq OCR + a SoccerNet-style identity state machine (lock, verify, split, unique numbers) |
+| **Map** | Project players onto a top-down rink | Per-rink calibration: radial lens model + homography + a smooth correction warp for stitched panoramas |
+| **Label** | Build the training data | A browser labeling tool with model pre-labels and an MCP server for AI-agent first passes |
+
+## Results
+
+**A dataset built from scratch:** 1,017 frames and 11,734 boxes from 7 games and three kinds of footage: LiveBarn fisheye panoramas, BlackDog broadcasts and iPhone video (HDR, tone-mapped).
+
+**Detection:** fine-tuning beats the stock model by a wide margin, and more varied data generalizes better.
+
+| | mAP50 | mAP50-95 |
+|---|---|---|
+| Stock YOLO26s ("person" only), on games v2 never saw | 0.527 | 0.425 |
+| Fine-tuned v2, same games and scoring | **0.921** | **0.845** |
+| v2 → v3 on a held-out SJSU broadcast game | 0.698 → **0.917** | 0.628 → **0.752** |
+| v2 → v3 on a held-out GCU LiveBarn game (new opponent) | 0.834 → **0.883** | 0.773 → 0.703 |
+
+**Jersey numbers:** fine-tuning PARSeq raised crop-level accuracy from 20% (stock) to 83%. On 3.5 minutes of a real game, checked by hand, the full pipeline locked 69 tracks to numbers with **0 wrong** (precision 1.00).
+
+**Tracking:** detector improvements cut track fragmentation by 55% (98 → 44 track IDs on a benchmark clip) and made the median track 4× longer. We also benchmarked BoT-SORT with camera-motion compensation and Re-ID on panning broadcast video; ByteTrack still kept tracks the longest.
+
+Details, caveats and every table: [the write-up](https://ellisodowd.github.io/final/).
+
+## Tech
+
+Python, PyTorch, Ultralytics YOLO26, ByteTrack, PARSeq, OpenCV, NumPy, ONNX Runtime Web, MCP, Typer, Cloudflare Workers, Google Colab (L4/A100).
+
+## Project proposal
+
+[Original proposal](https://docs.google.com/document/d/1lznrHTQNxP61BSuNCkVPr8zvCDYgIEyhROrcDW2ItI0/edit?usp=sharing)
+
+---
+
+# Using it
 
 ## Quick start
 
@@ -138,6 +183,18 @@ python -c "from ultralytics import YOLO; YOLO('yolo26s.pt').train(data='datasets
 
 The keyboard shortcuts are listed in the page's side panel.
 
+### Labeling in the browser, with no install (for outside labelers)
+
+`hv-label build-web` writes `out/web-labeler/`: the same labeling page running entirely in the browser, with the newest detector exported to ONNX for pre-labeling (onnxruntime-web). Upload the folder to any static host (for example, drag it onto Netlify Drop) and send labelers the link plus `docs/labeling-guide.md`.
+
+Labelers pick a game video on their own computer. Frames are sampled, pre-labeled and labeled in the browser; nothing is uploaded. **Send labels → Download labels** saves a small JSON file (labels plus a thumbnail per frame, no images). To add it to your project, run this with your copy of the same video:
+
+```
+hv-label import labels_<game>_<name>.json --video data/<game>.mp4      # --video GAME=PATH if a file has several games
+```
+
+The import finds each frame in the video by its time and checks it against the thumbnail, saves the JPEG, and records who labeled it (`hv-label status` counts done frames per labeler). Only done frames are imported; re-importing skips frames already in the project unless `--overwrite` is given. Anyone with the link can download the model file.
+
 ### Letting an AI agent label (Gemini in Antigravity, via MCP)
 
 An AI agent can do the first pass through the same labeler: no API key, it uses whatever model your agent runs. It sees each frame with the detector's boxes numbered, zooms in on players to read jersey numbers, and submits labels by box number (or removes bench and fan boxes). Its labels show up in the open page within a few seconds, marked **(AI)**. The frames stay *todo* for a person to review and press **Done**.
@@ -225,9 +282,9 @@ A player who leaves the frame for longer than ByteTrack's buffer comes back with
 hv-track --source data/clip.mp4 --out out/track/id --identify --ocr easyocr --roster data/roster.json
 ```
 
-**Next steps** (roughly the stages of SoccerNet's game-state pipeline):
+**Next steps:**
 
-1. Labeled sequences, plus a fine-tuned detector with hockey classes (player, goalie, referee, puck). COCO `person` also catches fans and the bench.
-2. A rink mask, so people in the stands and on the bench are dropped before tracking.
-3. Appearance ReID in the association step (DeepSORT/BoT-SORT-style) to fix ID switches in scrums and after line changes.
-4. A jersey-number reader that actually works on our crops (fine-tune on labeled torso crops), mapping team clusters to home/away, and a homography onto a top-down rink for speed, TOI, and shifts.
+1. Merge tracks offline by jersey number: two tracks that never overlap in time and read the same team and number are the same player.
+2. A fully held-out test game (new opponent, new rink) for every model.
+3. Hand-labeled identity ground truth on a short clip, to report HOTA and IDF1 instead of stability proxies.
+4. Game stats from rink coordinates: time on ice, shifts, speed and team spacing.
