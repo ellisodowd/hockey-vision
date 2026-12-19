@@ -5,7 +5,8 @@ Routes::
     GET  /                       the labeling page (static/index.html)
     GET  /api/project            classes, games, frames with boxes, progress
     GET  /api/videos             videos found under the data folder, with suggested game names
-    POST /api/games              {"video", "game", "n", "start", "end", "prelabel"} -> {"job": id}
+    GET  /api/models             detector checkpoints to pre-label / track with, and the defaults
+    POST /api/games              {"video", "game", "n", "start", "end", "prelabel", "model"} -> {"job": id}
     GET  /api/jobs/<id>          progress of an add-game job
     GET  /api/rev                change counter; the page polls it to pick up labels from an AI agent
 
@@ -24,7 +25,8 @@ OCR crops (label/ocr.py; the review page is /ocr)::
 
     GET  /ocr                    the crop review page (static/ocr.html)
     GET  /api/ocr                crops (grouped by player), review summary, generation job state
-    POST /api/ocr/generate       {"model", "window_s", "step"} -> starts tracking crops in the background
+    POST /api/ocr/generate       {"model", "window_s", "step", "ocr_model"} -> starts tracking crops in the
+                                 background, then (if ocr_model) reads every crop's number with PARSeq
     PUT  /api/ocr/<crop_id>      {"label": "17" | "unknown" | null}
     POST /api/ocr/export         {"out", "test_games", "val_games", "val_frac", "include_unknown"}
     GET  /ocr/img/<crop_id>.jpg  one crop
@@ -47,6 +49,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import unquote
 
+from label.models import DEFAULT_MODEL, list_models, list_ocr_models, resolve_model, resolve_ocr_model
 from label.project import (
     CLASSES, FRAMES_DIR, TEAMS, VISIBILITY, LabelError, ai_agreement, load_project, parse_time, progress, save_project,
     update_frame,
@@ -57,10 +60,16 @@ CHUNK = 1 << 20
 _ID = r"([A-Za-z0-9_\-]+)"
 
 
-def _default_detector_factory(width: int, model: str = "yolo26n.pt"):
-    from label.sample import prelabel_detector
+def _default_detector_factory(width: int, model: str = DEFAULT_MODEL):
+    from label.models import ProjectDetector
 
-    return prelabel_detector(model, width)
+    return ProjectDetector(model, width=width, conf=0.25)
+
+
+def _default_ocr_reader_factory(checkpoint: Optional[str]):
+    from identify.ocr import PARSeqBackend
+
+    return PARSeqBackend(checkpoint=checkpoint)
 
 
 class Job:
@@ -90,6 +99,7 @@ class LabelApp:
         root: str | Path = ".",
         detector_factory: Callable[[int], Any] = _default_detector_factory,
         ocr_detector_factory: Optional[Callable[[int], Any]] = None,
+        ocr_reader_factory: Callable[[Optional[str]], Any] = _default_ocr_reader_factory,
         prelabel_model: Optional[str] = None,
     ) -> None:
         self.dir = Path(project_dir)
@@ -103,16 +113,16 @@ class LabelApp:
         from label.sample import default_prelabel_model
 
         self.prelabel_model = prelabel_model or default_prelabel_model(self.root)
-        if detector_factory is _default_detector_factory:
-            detector_factory = lambda width: _default_detector_factory(width, self.prelabel_model)  # noqa: E731
         self.detector_factory = detector_factory
-        self._detectors: dict[int, Any] = {}
+        self._detectors: dict[tuple[str, int], Any] = {}
         self._probe_cache: dict[tuple[str, float], dict] = {}
         self.rev = 0  # bumped on every saved change, so open pages can notice an agent's edits
         from label.ai import AgentAPI
 
         self.ai = AgentAPI(self)
         self.ocr_detector_factory = ocr_detector_factory
+        self.ocr_reader_factory = ocr_reader_factory
+        self._readers: dict[str, Any] = {}
         self.ocr_lock = threading.Lock()
         self.ocr_job: dict[str, Any] = {"state": "idle", "done": 0, "total": 0, "message": ""}
         self._ocr: Optional[dict[str, Any]] = None
@@ -188,8 +198,10 @@ class LabelApp:
             raise LabelError("another job is still running; wait for it to finish")
         job = Job(game)
         self.jobs[job.id] = job
-        args = dict(video=video, game=game, n=n, start_s=start_s, end_s=end_s,
-                    prelabel=bool(body.get("prelabel", True)))
+        prelabel = bool(body.get("prelabel", True))
+        model = resolve_model(str(body.get("model") or DEFAULT_MODEL), self.root) if prelabel else None
+        args = dict(video=video, game=game, n=n, start_s=start_s, end_s=end_s, prelabel=prelabel,
+                    model=model)
         threading.Thread(target=self._run_add_game, args=(job, args), daemon=True).start()
         return job
 
@@ -200,11 +212,13 @@ class LabelApp:
             try:
                 detect = None
                 if a["prelabel"]:
-                    job.state, job.message = "loading", "Loading the detector…"
+                    job.state, job.message = "loading", f"Loading {Path(a['model']).name}…"
                     width = probe_video(a["video"])["width"]
-                    if width not in self._detectors:
-                        self._detectors[width] = self.detector_factory(width)
-                    detect = self._detectors[width]
+                    key = (a["model"], width)
+                    if key not in self._detectors:
+                        self._detectors[key] = (self.detector_factory(width) if a["model"] == DEFAULT_MODEL
+                                                else self.detector_factory(width, a["model"]))
+                    detect = self._detectors[key]
                 job.state, job.message = "sampling", "Sampling frames…"
 
                 def prog(done: int, total: int) -> None:
@@ -240,7 +254,11 @@ class LabelApp:
 
     def ocr_default_model(self) -> str:
         best = self.root / "out" / "best.pt"
-        return str(best.relative_to(self.root)) if best.exists() else "yolo26n.pt"
+        return best.relative_to(self.root).as_posix() if best.exists() else DEFAULT_MODEL
+
+    def models(self) -> dict[str, Any]:
+        return {"models": list_models(self.root), "default": self.prelabel_model, "ocr_default": self.ocr_default_model(),
+                "ocr_models": list_ocr_models(self.root)}
 
     def ocr_public(self) -> dict[str, Any]:
         from label.ocr import sorted_crops, summary
@@ -263,13 +281,14 @@ class LabelApp:
             return {"crop": c, "summary": summary(self.ocr_data())}
 
     def ocr_generate(self, body: dict[str, Any]) -> dict[str, Any]:
-        from label.ocr import generate_crops
+        from label.ocr import generate_crops, read_numbers
 
         if self.ocr_job["state"] == "running":
             raise LabelError("already generating crops")
         model = str(body.get("model") or self.ocr_default_model())
-        if model.endswith(".pt") and "/" in model and not (self.root / model).exists() and not Path(model).exists():
-            raise LabelError(f"model {model} not found")
+        path = resolve_model(model, self.root)
+        ocr_model = str(body.get("ocr_model") or "")
+        ocr_ckpt = resolve_ocr_model(ocr_model, self.root) if ocr_model else None
         try:
             window_s = float(body.get("window_s", 2.0)); step = int(body.get("step", 15))
         except (TypeError, ValueError):
@@ -285,12 +304,23 @@ class LabelApp:
 
         def run():
             try:
-                path = str(self.root / model) if (self.root / model).exists() else model
                 r = generate_crops(self.dir, model=path, window_s=window_s, step=step,
                                    detector_factory=self.ocr_detector_factory, progress=prog)
+                done = f"Added {r['new_crops']} crops from {r['frames']} frames."
+                if ocr_model:
+                    name = Path(ocr_model).name
+                    job.update(done=0, total=0, message=f"loading {name}…")
+                    if ocr_model not in self._readers:
+                        self._readers[ocr_model] = self.ocr_reader_factory(ocr_ckpt)
+
+                    def read_prog(i, n, _):
+                        job.update(done=i, total=n, message=f"reading numbers with {name}")
+
+                    rr = read_numbers(self.dir, self._readers[ocr_model], ocr_model, progress=read_prog)
+                    done += f" {name} read {rr['read']} crops ({rr['with_number']} with a number)."
                 with self.ocr_lock:
                     self._ocr = None  # reload what the generator wrote
-                job.update(state="done", message=f"Added {r['new_crops']} crops from {r['frames']} frames.")
+                job.update(state="done", message=done)
             except LabelError as e:
                 job.update(state="error", message=str(e))
             except Exception as e:
@@ -432,6 +462,8 @@ def make_handler(app: LabelApp):
                 return self._json({"rev": app.rev})
             if path.startswith("/api/ai/"):
                 return self._ai_get(path)
+            if path == "/api/models":
+                return self._json(app.models())
             if path == "/api/videos":
                 with app.lock:
                     return self._json({"data_dir": str(app.data_dir), "videos": app.videos()})

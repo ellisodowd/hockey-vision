@@ -59,11 +59,15 @@ def add(
         _fail(f"video not found: {video}")
     detect = None
     if prelabel:
-        from label.sample import default_prelabel_model, prelabel_detector, probe_video
+        from label.models import ProjectDetector, resolve_model
+        from label.sample import default_prelabel_model, probe_video
 
         model = model or default_prelabel_model()
         typer.echo(f"pre-labeling with {model}")
-        detect = prelabel_detector(model, probe_video(video)["width"], conf=conf, imgsz=imgsz)
+        try:
+            detect = ProjectDetector(resolve_model(model, "."), width=imgsz or probe_video(video)["width"], conf=conf)
+        except LabelError as e:
+            _fail(str(e))
     try:
         add_video(project, video, game, n=n, start_s=parse_time(start),
                   end_s=parse_time(end) if end else None, min_change=min_change,
@@ -136,6 +140,8 @@ def ocr_crops(
     step: int = typer.Option(15, "--step", help="Save a crop every N video frames (15 = every 0.5 s at 30 fps)."),
     game: list[str] = typer.Option([], "--game", help="Only these games (repeatable)."),
     redo: bool = typer.Option(False, "--redo", help="Re-process frames that already have crops."),
+    ocr: str = typer.Option("", "--ocr", help="Also read every crop's number with PARSeq: a checkpoint path, e.g. "
+                            "models/parseq_ft_v1_time.pt, or 'parseq-pretrained'. Shown next to each crop at /ocr."),
 ) -> None:
     """Track each labeled player around their done frame and save torso crops for OCR review (page: /ocr)."""
     from tqdm import tqdm
@@ -159,6 +165,19 @@ def ocr_crops(
     bar.close()
     typer.echo(f"{r['new_crops']} new crops from {r['frames']} frames; {r['crops']} crops total, "
                f"{r['reviewed']} reviewed. Review them at /ocr in the labeler.")
+    if ocr:
+        from identify.ocr import PARSeqBackend
+        from label.models import resolve_ocr_model
+        from label.ocr import read_numbers
+
+        try:
+            ckpt = resolve_ocr_model(ocr, ".")
+        except LabelError as e:
+            _fail(str(e))
+        bar = tqdm(unit="crop", desc=f"reading with {Path(ocr).name}")
+        rr = read_numbers(project, PARSeqBackend(checkpoint=ckpt), ocr, progress=prog)
+        bar.close()
+        typer.echo(f"{Path(ocr).name} read {rr['read']} crops ({rr['with_number']} with a number).")
 
 
 @app.command("ocr-export")

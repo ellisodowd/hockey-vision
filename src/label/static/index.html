@@ -624,12 +624,17 @@ $("#modalX").onclick = closeModal;
 $("#modal").addEventListener("mousedown", e => { if(e.target.id === "modal") closeModal(); });
 const hms = s => { s = Math.max(0, Math.round(s)); return `${Math.floor(s/3600)}:${String(Math.floor(s%3600/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`; };
 
-let chosen = null;
+let chosen = null, models = null;
+const MODEL_KEY = "hvl-prelabel-model";
+function modelOptions(list, pick){
+  return list.map(m => `<option value="${esc(m)}" ${m === pick ? "selected" : ""}>${esc(m)}</option>`).join("");
+}
 async function openGames(){
-  openModal(`<h2>Add a game</h2><p class="muted">Pick a video from <code id="dataDir">data/</code>. Frames are spread evenly over the time range you choose and pre-labeled by YOLO.</p>
+  openModal(`<h2>Add a game</h2><p class="muted">Pick a video from <code id="dataDir">data/</code>. Frames are spread evenly over the time range you choose and pre-labeled by the detector you pick.</p>
     <div id="vlist" class="vlist"><span class="muted">Looking for videos…</span></div><div id="addForm"></div>`);
   let r;
-  try{ r = await api("GET", "/api/videos"); }catch(e){ $("#vlist").textContent = e.message; return; }
+  try{ [r, models] = await Promise.all([api("GET", "/api/videos"), api("GET", "/api/models")]); }
+  catch(e){ $("#vlist").textContent = e.message; return; }
   $("#dataDir").textContent = r.data_dir;
   if(!r.videos.length){
     $("#vlist").innerHTML = `<p>No videos found. Put game videos (.mp4, .mov…) in <code>${esc(r.data_dir)}</code>, then reopen this dialog.</p>`;
@@ -656,15 +661,24 @@ function showAddForm(v){
       <label>From</label><input type="text" id="gStart" value="0:00:00" placeholder="H:MM:SS">
       <label>To</label><input type="text" id="gEnd" value="${hms(v.duration_s)}" placeholder="H:MM:SS">
       <span class="hint">Skip warmups and the empty rink. The whole video is ${hms(v.duration_s)}.</span>
-      <label>Pre-label</label><span><input type="checkbox" id="gPre" checked> with <code id="gPreModel">YOLO</code>, recommended: you fix boxes instead of drawing them</span>
+      <label>Pre-label with</label><span><input type="checkbox" id="gPre" checked> <select id="gModel">${modelOptions(models.models, savedModel())}</select></span>
+      <span class="hint">Recommended: you fix boxes instead of drawing them. yolo26n.pt finds people (all come in as player); a fine-tune trained on your labels also sets player / goalie / referee.</span>
     </div>
     <div class="row" style="margin-top:14px"><button class="primary" id="gGo">Add game</button><span id="gMsg" class="muted"></span></div>
     <div class="bar" id="gBar" style="display:none"><div></div></div>`;
   $("#gGo").onclick = addGame;
+  $("#gPre").onchange = () => { $("#gModel").disabled = !$("#gPre").checked; };
+}
+function savedModel(){
+  let m = null;
+  try{ m = localStorage.getItem(MODEL_KEY); }catch{}
+  return models.models.includes(m) ? m : models.default;
 }
 async function addGame(){
   const body = {video: chosen.path, game: $("#gName").value.trim(), n: +$("#gN").value,
-                start: $("#gStart").value.trim(), end: $("#gEnd").value.trim(), prelabel: $("#gPre").checked};
+                start: $("#gStart").value.trim(), end: $("#gEnd").value.trim(), prelabel: $("#gPre").checked,
+                model: $("#gModel").value};
+  try{ localStorage.setItem(MODEL_KEY, body.model); }catch{}
   $("#gGo").disabled = true; $("#gMsg").className = "muted"; $("#gMsg").textContent = "Starting…";
   let job;
   try{ job = await api("POST", "/api/games", body); }
@@ -741,7 +755,6 @@ function maybeHelp(){
   try{ seen = localStorage.getItem("hvl-help-seen") === "1"; }catch{}
   if(!seen && !modalOpen()) openHelp();
 }
-$("#gamesBtn").addEventListener("click", () => { if(P && P.prelabel_model) $("#gPreModel").textContent = P.prelabel_model.split("/").pop(); });
 const gamesDialog = () => (LOCAL ? LOCAL.openGames : openGames)();
 $("#gamesBtn").onclick = gamesDialog;
 $("#emptyAdd").onclick = gamesDialog;

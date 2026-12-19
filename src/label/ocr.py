@@ -12,12 +12,13 @@ Layout on disk, next to project.json::
     <project>/ocr/ocr.json          crops + review labels
     <project>/ocr/crops/<id>.jpg     torso crops
 
-Each crop::
+Each crop (``ocr`` is present once an OCR model has read it)::
 
     {"id", "frame_id", "video", "frame", "dt", "box_id", "team", "cls", "xyxy",
      "suggested": "17" | "unknown",   # the number on the labeled box this track was matched to
      "label": None | "17" | "unknown", # the reviewer's answer (None = not reviewed yet)
-     "source": "label" | "track"}      # the labeled box itself, or a tracked view of it
+     "source": "label" | "track",      # the labeled box itself, or a tracked view of it
+     "ocr": {"model", "number": "17" | None, "conf": 0.93}}  # what the OCR model read
 """
 from __future__ import annotations
 
@@ -240,6 +241,38 @@ def generate_crops(
     return {"frames": len(todo), "new_crops": new, **summary(data)}
 
 
+def read_numbers(
+    project_dir: str | Path,
+    reader: Any,
+    model_name: str,
+    *,
+    redo: bool = False,
+    batch: int = 64,
+    progress: Optional[Callable[[int, int, str], None]] = None,
+) -> dict[str, Any]:
+    """Run an OCR reader (``.read(crops) -> [OCRRead]``, see identify.ocr) over the crops.
+
+    Crops this model already read are skipped unless redo, so it is cheap to re-run after generating
+    more crops. The read is stored on each crop as ``ocr``; reviews are untouched.
+    """
+    project_dir = Path(project_dir)
+    data = load_ocr(project_dir)
+    crops_dir = project_dir / OCR_DIR / CROPS_DIR
+    todo = [c for c in data["crops"] if redo or (c.get("ocr") or {}).get("model") != model_name]
+    for i in range(0, len(todo), batch):
+        if progress:
+            progress(i, len(todo), "")
+        pairs = [(c, cv2.imread(str(crops_dir / f"{c['id']}.jpg"))) for c in todo[i:i + batch]]
+        pairs = [(c, im) for c, im in pairs if im is not None]
+        for (c, _), r in zip(pairs, reader.read([im for _, im in pairs])):
+            c["ocr"] = {"model": model_name, "number": None if r.number is None else str(r.number),
+                        "conf": round(float(r.conf), 3)}
+        save_ocr(project_dir, data)
+    if progress:
+        progress(len(todo), len(todo), "")
+    return {"read": len(todo), "with_number": sum(1 for c in todo if (c.get("ocr") or {}).get("number"))}
+
+
 # ---------------------------------------------------------------------- review
 def sorted_crops(data: dict[str, Any]) -> list[dict]:
     """Group each player's crops together (frame, box, time) so a reviewer sees one player at a time."""
@@ -284,12 +317,15 @@ def export_ocr(
     counts: dict[str, dict[str, int]] = {}
     with open(_mk(out) / "labels.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["path", "label", "split", "video", "frame", "team", "cls", "source", "crop_id"])
+        w.writerow(["path", "label", "split", "video", "frame", "team", "cls", "source", "crop_id",
+                    "ocr_number", "ocr_conf", "ocr_model"])
         for c in rows:
             split = splits[c["frame_id"]]
             rel = f"{split}/{c['id']}.jpg"
             shutil.copyfile(project_dir / OCR_DIR / CROPS_DIR / f"{c['id']}.jpg", _mk(out / split) / f"{c['id']}.jpg")
-            w.writerow([rel, c["label"], split, c["video"], c["frame"], c["team"], c["cls"], c["source"], c["id"]])
+            r = c.get("ocr") or {}
+            w.writerow([rel, c["label"], split, c["video"], c["frame"], c["team"], c["cls"], c["source"], c["id"],
+                        r.get("number") or "", r.get("conf", ""), r.get("model", "")])
             s = counts.setdefault(split, {"crops": 0, "readable": 0})
             s["crops"] += 1
             s["readable"] += c["label"] != UNKNOWN

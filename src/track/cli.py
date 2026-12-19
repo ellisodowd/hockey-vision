@@ -54,6 +54,8 @@ def main(
     skip_classes: str = typer.Option("referee", "--skip-classes", help="Classes the class check skips, names or ids. Names the model lacks (e.g. COCO has no referee) are ignored with a warning."),
     split: bool = typer.Option(True, "--split/--no-split", help="When a track switches players (a different number after a suspicion trigger, or a confident team flip), continue it under a new id so the old number stays with the old player."),
     unique_numbers: bool = typer.Option(True, "--unique-numbers/--no-unique-numbers", help="Two tracks on screen at once can't share a team and number: the first to lock it keeps it."),
+    lock_span: int = typer.Option(10, "--lock-span", help="Processed frames a number's reads must span before it locks; 0 = off."),
+    change_span: int = typer.Option(30, "--change-span", help="Processed frames a different number's reads must span before it replaces a track's number (split or reassign), so short bursts of confident misreads can't; 0 = off."),
 ) -> None:
     """Run detector + tracker over --source and write MOT-format tracks for hv-eval."""
     if not source.exists():
@@ -96,7 +98,8 @@ def main(
                                  lock_weight=lock_weight, good_box_h=good_box_h, sharp_ref=sharp_ref,
                                  recheck_every=recheck_every, recheck_quality=recheck_quality,
                                  skip_classes=skip_classes if class_check else None,
-                                 split=split, unique_numbers=unique_numbers),
+                                 split=split, unique_numbers=unique_numbers,
+                                 lock_span=lock_span, change_span=change_span),
         )
     except ValueError as e:
         typer.echo(f"error: {e}", err=True)
